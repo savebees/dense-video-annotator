@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import random
 from collections.abc import Mapping
 from typing import Any
 
+from videocap.adapters.llm import LLM
+from videocap.prompts import build_qa_generation_prompt
 from videocap.schema import validate_record
 
 _GLOBAL_TASKS = {
@@ -26,6 +31,15 @@ _GLOBAL_TASKS = {
         "How do the events unfold from beginning to end?",
     ),
 }
+
+GENERATED_QA_TASKS = (
+    "event_understanding",
+    "temporal_reasoning",
+    "causal_reasoning",
+    "action_recognition",
+    "scene_transition",
+    "camera_understanding",
+)
 
 
 def derive_qa(record: Mapping[str, Any], *, split: str = "unspecified") -> dict[str, Any]:
@@ -78,4 +92,209 @@ def derive_qa(record: Mapping[str, Any], *, split: str = "unspecified") -> dict[
     }
 
 
-__all__ = ["derive_qa"]
+def _range_text(start_ms: int, end_ms: int) -> str:
+    return f"From {start_ms} ms to {end_ms} ms."
+
+
+def derive_choice_qa(record: Mapping[str, Any], *, split: str = "unspecified") -> dict[str, Any]:
+    """Create temporal-grounding multiple-choice examples with boundary distractors."""
+
+    validate_record(record)
+    video_id = record["video_id"]
+    boundaries = sorted(
+        {event["start_ms"] for event in record["events"]}
+        | {event["end_ms"] for event in record["events"]}
+    )
+    examples: list[dict[str, Any]] = []
+    for event in record["events"]:
+        correct = _range_text(event["start_ms"], event["end_ms"])
+        distractors = [
+            _range_text(start_ms, end_ms)
+            for position, start_ms in enumerate(boundaries)
+            for end_ms in boundaries[position + 1 :]
+            if (start_ms, end_ms) != (event["start_ms"], event["end_ms"])
+        ]
+        if not distractors:
+            continue
+        seed = hashlib.sha256(f"{video_id}:{event['event_id']}:choice".encode()).digest()
+        rng = random.Random(seed)
+        choices = rng.sample(distractors, min(3, len(distractors)))
+        choices.append(correct)
+        rng.shuffle(choices)
+        examples.append(
+            {
+                "qa_id": f"{video_id}__{event['event_id']}__grounding_choice",
+                "task": "temporal_grounding_choice",
+                "question": f"Which time range does this event occur in: {event['caption']}",
+                "choices": choices,
+                "answer": correct,
+                "provenance": {
+                    "event_ids": [event["event_id"]],
+                    "evidence_frames_ms": event["evidence_frames_ms"],
+                },
+            }
+        )
+    return {
+        "schema_version": "videocap-qa/v0.1",
+        "video_id": video_id,
+        "split": split,
+        "examples": examples,
+    }
+
+
+def build_qa_record(
+    record: Mapping[str, Any],
+    *,
+    split: str = "unspecified",
+    include_choices: bool = True,
+) -> dict[str, Any]:
+    """Build a QA record containing the template examples and optional choices."""
+
+    document = derive_qa(record, split=split)
+    if include_choices:
+        document["examples"].extend(derive_choice_qa(record, split=split)["examples"])
+    return document
+
+
+def _require_text(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"generated QA {label} must be a non-empty string")
+    return value.strip()
+
+
+def _generated_items(text: str) -> list[Any]:
+    stripped = text.strip()
+    start = stripped.find("[")
+    end = stripped.rfind("]")
+    if start < 0 or end <= start:
+        raise ValueError("generated QA response must contain a JSON array")
+    try:
+        items = json.loads(stripped[start : end + 1])
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"generated QA response is not valid JSON: {exc.msg}") from exc
+    if not isinstance(items, list) or not items:
+        raise ValueError("generated QA response must be a non-empty JSON array")
+    return items
+
+
+def parse_generated_qa(text: str, record: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Parse and validate LLM-written questions against the source annotation."""
+
+    events = {event["event_id"]: event for event in record["events"]}
+    parsed: list[dict[str, Any]] = []
+    seen_questions: set[str] = set()
+    for index, item in enumerate(_generated_items(text)):
+        if not isinstance(item, Mapping):
+            raise ValueError(f"generated QA item {index} must be an object")
+        task = _require_text(item.get("task"), f"item {index} task")
+        if task not in GENERATED_QA_TASKS:
+            raise ValueError(f"generated QA item {index} has unsupported task {task!r}")
+        question = _require_text(item.get("question"), f"item {index} question")
+        answer = _require_text(item.get("answer"), f"item {index} answer")
+        event_ids = item.get("event_ids")
+        if not isinstance(event_ids, list) or not event_ids:
+            raise ValueError(f"generated QA item {index} event_ids must be a non-empty array")
+        clean_event_ids: list[str] = []
+        for event_id in event_ids:
+            if not isinstance(event_id, str) or event_id not in events:
+                raise ValueError(f"generated QA item {index} references unknown event {event_id!r}")
+            clean_event_ids.append(event_id)
+        if len(set(clean_event_ids)) != len(clean_event_ids):
+            raise ValueError(f"generated QA item {index} repeats an event_id")
+        cited = [events[event_id] for event_id in clean_event_ids]
+        raw_frames = item.get("evidence_frames_ms", [])
+        if not isinstance(raw_frames, list):
+            raise ValueError(f"generated QA item {index} evidence_frames_ms must be an array")
+        frames: list[int] = []
+        for frame in raw_frames:
+            if isinstance(frame, bool) or not isinstance(frame, int):
+                raise ValueError(
+                    f"generated QA item {index} evidence frame {frame!r} must be an integer"
+                )
+            if not any(event["start_ms"] <= frame <= event["end_ms"] for event in cited):
+                raise ValueError(
+                    f"generated QA item {index} evidence frame {frame} is outside "
+                    "the referenced events"
+                )
+            frames.append(frame)
+        normalized_question = " ".join(question.casefold().split())
+        if normalized_question in seen_questions:
+            raise ValueError(f"generated QA item {index} repeats a question")
+        seen_questions.add(normalized_question)
+        parsed.append(
+            {
+                "task": task,
+                "question": question,
+                "answer": answer,
+                "event_ids": clean_event_ids,
+                "evidence_frames_ms": sorted(set(frames)),
+            }
+        )
+    return parsed
+
+
+def validate_qa_provenance(document: Mapping[str, Any], record: Mapping[str, Any]) -> None:
+    """Check that every QA example cites known events and in-range evidence frames."""
+
+    events = {event["event_id"]: event for event in record["events"]}
+    for index, example in enumerate(document["examples"]):
+        provenance = example["provenance"]
+        cited_event_ids = provenance["event_ids"]
+        for event_id in cited_event_ids:
+            if event_id not in events:
+                raise ValueError(f"QA example {index} references unknown event {event_id!r}")
+        cited = [events[event_id] for event_id in cited_event_ids]
+        for frame in provenance["evidence_frames_ms"]:
+            if not any(event["start_ms"] <= frame <= event["end_ms"] for event in cited):
+                raise ValueError(
+                    f"QA example {index} evidence frame {frame} is outside its referenced events"
+                )
+
+
+def generate_qa(
+    record: Mapping[str, Any],
+    llm: LLM,
+    *,
+    split: str = "unspecified",
+    count: int = 4,
+) -> dict[str, Any]:
+    """Ask an LLM for grounded short-answer questions and validate their provenance."""
+
+    validate_record(record)
+    prompt = build_qa_generation_prompt(record, count=count)
+    parsed = llm.chat.complete_parsed(
+        [{"role": "user", "content": prompt}],
+        max_tokens=2500,
+        parse=lambda text: parse_generated_qa(text, record),
+    )
+    examples: list[dict[str, Any]] = []
+    for index, item in enumerate(parsed):
+        examples.append(
+            {
+                "qa_id": f"{record['video_id']}__generated_{index:04d}",
+                "task": item["task"],
+                "question": item["question"],
+                "answer": item["answer"],
+                "provenance": {
+                    "event_ids": item["event_ids"],
+                    "evidence_frames_ms": item["evidence_frames_ms"],
+                },
+            }
+        )
+    return {
+        "schema_version": "videocap-qa/v0.1",
+        "video_id": record["video_id"],
+        "split": split,
+        "examples": examples,
+    }
+
+
+__all__ = [
+    "GENERATED_QA_TASKS",
+    "build_qa_record",
+    "derive_choice_qa",
+    "derive_qa",
+    "generate_qa",
+    "parse_generated_qa",
+    "validate_qa_provenance",
+]

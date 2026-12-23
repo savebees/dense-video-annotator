@@ -19,4 +19,13 @@ def validate_record(document: Mapping[str, Any]) -> None:
     jsonschema.Draft202012Validator(load_schema()).validate(dict(document))
 
 
-__all__ = ["load_schema", "validate_record"]
+def load_qa_schema() -> dict[str, Any]:
+    resource = files("videocap.schemas").joinpath("videocap-qa.schema.json")
+    return json.loads(resource.read_text(encoding="utf-8"))
+
+
+def validate_qa_record(document: Mapping[str, Any]) -> None:
+    jsonschema.Draft202012Validator(load_qa_schema()).validate(dict(document))
+
+
+__all__ = ["load_qa_schema", "load_schema", "validate_qa_record", "validate_record"]

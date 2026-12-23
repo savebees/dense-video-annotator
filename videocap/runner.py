@@ -17,6 +17,7 @@ from videocap.config import Config
 from videocap.dataset import manifest_sha256
 from videocap.io import atomic_write_json, atomic_write_jsonl
 from videocap.pipeline import VideoCap
+from videocap.schema import validate_record
 from videocap.structured import VideoSample
 
 
@@ -50,6 +51,43 @@ def _run_id() -> str:
     return f"videocap__{timestamp}__{uuid.uuid4().hex[:8]}"
 
 
+def _load_annotations(path: Path) -> list[Mapping[str, Any]]:
+    if not path.exists():
+        return []
+    records: list[Mapping[str, Any]] = []
+    with path.open(encoding="utf-8") as handle:
+        for line_number, line in enumerate(handle, 1):
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    f"invalid annotation record at {path}:{line_number}: {exc}"
+                ) from exc
+            if not isinstance(record, dict):
+                raise ValueError(f"annotation record at {path}:{line_number} must be an object")
+            validate_record(record)
+            records.append(record)
+    return records
+
+
+def _archive_stage_dir(run_dir: Path, sample_dir: Path) -> Path:
+    """Move a failed attempt aside so the retry can start from a clean directory."""
+
+    archive_root = run_dir / "attempts"
+    archive_root.mkdir(exist_ok=True)
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    stem = f"{sample_dir.name}__{stamp}"
+    archive = archive_root / stem
+    counter = 1
+    while archive.exists():
+        archive = archive_root / f"{stem}-{counter}"
+        counter += 1
+    sample_dir.rename(archive)
+    return archive
+
+
 def run(
     pipeline: VideoCap,
     samples: Sequence[VideoSample],
@@ -58,58 +96,105 @@ def run(
     output_root: str | Path,
     *,
     run_id: str | None = None,
+    resume: bool = False,
 ) -> RunResult:
+    if resume and run_id is None:
+        raise ValueError("resume requires an explicit run_id")
     resolved_id = run_id or _run_id()
     if Path(resolved_id).name != resolved_id:
         raise ValueError("run_id must be a plain directory name")
     run_dir = Path(output_root).expanduser().resolve() / resolved_id
-    run_dir.mkdir(parents=True, exist_ok=False)
     stages_dir = run_dir / "stages"
-    stages_dir.mkdir()
-
     config_document = config.to_dict()
     config_json = json.dumps(config_document, sort_keys=True, separators=(",", ":"))
-    git_commit, git_dirty = _git_state()
-    manifest = {
-        "schema_version": "videocap-run/v0.1",
-        "run_id": resolved_id,
-        "created_at": datetime.now(timezone.utc).isoformat(),
-        "videocap_version": pipeline.version,
-        "dataset": {
-            "manifest": Path(manifest_path).name,
-            "sha256": manifest_sha256(manifest_path),
-            "videos": len(samples),
-        },
-        "config_sha256": hashlib.sha256(config_json.encode()).hexdigest(),
-        "git_commit": git_commit,
-        "git_dirty": git_dirty,
-    }
-    atomic_write_json(run_dir / "manifest.json", manifest)
-    atomic_write_json(run_dir / "config.json", config_document)
+    config_sha256 = hashlib.sha256(config_json.encode()).hexdigest()
+    manifest_sha256_value = manifest_sha256(manifest_path)
+
+    completed: dict[str, Mapping[str, Any]] = {}
+    if resume:
+        manifest_file = run_dir / "manifest.json"
+        if not manifest_file.is_file():
+            raise ValueError(f"cannot resume: missing run manifest: {manifest_file}")
+        previous = json.loads(manifest_file.read_text(encoding="utf-8"))
+        if not isinstance(previous, Mapping) or not isinstance(previous.get("dataset"), Mapping):
+            raise ValueError("cannot resume: run manifest is not a valid run document")
+        if previous["dataset"].get("sha256") != manifest_sha256_value:
+            raise ValueError("cannot resume: manifest sha256 does not match the original run")
+        if previous["dataset"].get("videos") != len(samples):
+            raise ValueError("cannot resume: sample count does not match the original run")
+        if previous.get("config_sha256") != config_sha256:
+            raise ValueError("cannot resume: config does not match the original run")
+        stages_dir.mkdir(parents=True, exist_ok=True)
+        expected = {sample.video_id: sample for sample in samples}
+        for record in _load_annotations(run_dir / config.pipeline.output_name):
+            video_id = record["video_id"]
+            if video_id not in expected:
+                raise ValueError(f"cannot resume: annotation references unknown video {video_id!r}")
+            if video_id in completed:
+                raise ValueError(f"cannot resume: duplicate annotation for video {video_id!r}")
+            if record["duration_ms"] != expected[video_id].duration_ms:
+                raise ValueError(f"cannot resume: duration mismatch for video {video_id!r}")
+            completed[video_id] = record
+    else:
+        run_dir.mkdir(parents=True, exist_ok=False)
+        stages_dir.mkdir()
+        git_commit, git_dirty = _git_state()
+        manifest = {
+            "schema_version": "videocap-run/v0.1",
+            "run_id": resolved_id,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "videocap_version": pipeline.version,
+            "dataset": {
+                "manifest": Path(manifest_path).name,
+                "sha256": manifest_sha256_value,
+                "videos": len(samples),
+            },
+            "config_sha256": config_sha256,
+            "git_commit": git_commit,
+            "git_dirty": git_dirty,
+        }
+        atomic_write_json(run_dir / "manifest.json", manifest)
+        atomic_write_json(run_dir / "config.json", config_document)
 
     started = time.perf_counter()
-    records: list[Mapping[str, Any]] = []
-    failures: list[Mapping[str, Any]] = []
+    failures: dict[str, Mapping[str, Any]] = {}
+
+    def write_results() -> None:
+        atomic_write_jsonl(
+            run_dir / config.pipeline.output_name,
+            (completed[sample.video_id] for sample in samples if sample.video_id in completed),
+        )
+        atomic_write_jsonl(
+            run_dir / "failures.jsonl",
+            (failures[sample.video_id] for sample in samples if sample.video_id in failures),
+        )
+
     for sample in samples:
+        if sample.video_id in completed:
+            continue
         sample_dir = stages_dir / sample.video_id
+        if sample_dir.exists():
+            _archive_stage_dir(run_dir, sample_dir)
         try:
-            records.append(pipeline.process(sample, sample_dir))
+            record = pipeline.process(sample, sample_dir)
+            completed[sample.video_id] = record
+            failures.pop(sample.video_id, None)
         except Exception as exc:
             failure = {
                 "video_id": sample.video_id,
                 "error_type": type(exc).__name__,
                 "message": str(exc),
             }
-            failures.append(failure)
+            failures[sample.video_id] = failure
             sample_dir.mkdir(parents=True, exist_ok=True)
             atomic_write_json(sample_dir / "failure.json", failure)
+        write_results()
 
-    atomic_write_jsonl(run_dir / config.pipeline.output_name, records)
-    atomic_write_jsonl(run_dir / "failures.jsonl", failures)
+    write_results()
     summary = {
         "run_id": resolved_id,
         "videos": len(samples),
-        "succeeded": len(records),
+        "succeeded": len(completed),
         "failed": len(failures),
         "duration_sec": round(time.perf_counter() - started, 3),
     }

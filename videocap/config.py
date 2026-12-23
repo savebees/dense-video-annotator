@@ -18,6 +18,7 @@ class ModelConfig:
     model: str
     timeout_sec: float = 120.0
     max_retries: int = 2
+    max_parse_retries: int = 2
     extra_body: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -28,6 +29,8 @@ class ModelConfig:
             raise ValueError("timeout_sec must be positive")
         if self.max_retries < 0:
             raise ValueError("max_retries must be non-negative")
+        if self.max_parse_retries < 0:
+            raise ValueError("max_parse_retries must be non-negative")
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ModelConfig:
@@ -37,6 +40,7 @@ class ModelConfig:
             model=str(data["model"]),
             timeout_sec=float(data.get("timeout_sec", 120)),
             max_retries=int(data.get("max_retries", 2)),
+            max_parse_retries=int(data.get("max_parse_retries", 2)),
             extra_body=dict(data.get("extra_body", {})),
         )
 
@@ -58,6 +62,7 @@ class VLMConfig(ModelConfig):
             model=str(data["model"]),
             timeout_sec=float(data.get("timeout_sec", 120)),
             max_retries=int(data.get("max_retries", 2)),
+            max_parse_retries=int(data.get("max_parse_retries", 2)),
             extra_body=dict(data.get("extra_body", {})),
             frame_height=int(data.get("frame_height", 460)),
         )
@@ -121,6 +126,7 @@ class Config:
                 "model": config.model,
                 "timeout_sec": config.timeout_sec,
                 "max_retries": config.max_retries,
+                "max_parse_retries": config.max_parse_retries,
                 "extra_body": dict(config.extra_body),
             }
 

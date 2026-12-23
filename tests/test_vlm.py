@@ -5,6 +5,7 @@ import pytest
 
 from videocap.adapters.vlm import (
     VLM,
+    InconsistentBoundary,
     coarse_boundary_frames,
     fine_boundary_frames,
     parse_boundary,
@@ -143,3 +144,31 @@ def test_boundary_parser_requires_supplied_frames():
             end_frames=(3_000, 4_000),
             coarse=False,
         )
+
+
+def test_boundary_parser_exposes_inconsistent_as_a_distinct_outcome():
+    with pytest.raises(InconsistentBoundary):
+        parse_boundary(
+            "STATUS: INCONSISTENT\nSTART_MS: NONE\nEND_MS: NONE",
+            start_frames=(0, 1_000),
+            end_frames=(3_000, 4_000),
+            coarse=True,
+        )
+
+
+class InconsistentChat:
+    def complete_parsed(self, messages, *, max_tokens, parse):
+        return parse("STATUS: INCONSISTENT\nSTART_MS: NONE\nEND_MS: NONE")
+
+
+def test_vlm_boundary_review_returns_none_when_event_is_inconsistent():
+    vlm = VLM.__new__(VLM)
+    vlm.chat = InconsistentChat()
+    vlm.frame_height = 460
+    vlm._frames = {}
+    vlm._image = lambda sample, timestamp: "data:image/jpeg;base64,AA=="
+    window = ProcessingWindow("W0001", 0, 24_000, (0, 23_999))
+    event = EventProposal("event_0000", ("W0001",), "A person cooks.", 0, 24_000)
+    sample = VideoSample("clip", Path("clip.mp4"), 24_000)
+
+    assert vlm.review_event_boundary(sample, event, (window,)) is None

@@ -143,6 +143,22 @@ uv run videocap run videos.jsonl \
 
 使用 `pip` 时，请在已激活的虚拟环境中将 `uv run videocap` 替换为 `videocap`。
 
+如果一批视频中途中断或部分视频失败，可以使用相同的 run ID 加上 `--resume` 续跑：
+
+```bash
+uv run videocap run videos.jsonl \
+  --config configs/videocap.json \
+  --output-root runs \
+  --run-id my-run --resume
+```
+
+`--resume` 会校验 manifest 和 config 是否与上次一致，跳过已写入 `annotations.jsonl` 的视频，
+只重跑其余视频；每处理完一个视频就会刷新结果。被边界审查拒绝的事件会记入
+`stages/<video_id>/rejected_events.jsonl`，不会导致整条视频失败。
+
+`max_parse_retries`（默认 `2`，按模型配置）控制格式校验失败时，将错误信息回传给模型并重试的
+次数。
+
 使用 Claude Code、Codex 或其他 coding agent 时，可直接粘贴：
 
 > 请在此仓库中使用我的 OpenAI-compatible VLM 和 LLM provider 与模型配置 VideoCap，将所有 API key 保存在环境变量中，根据我的视频目录生成 `videos.jsonl`，并完成单视频 smoke test。
@@ -163,6 +179,32 @@ uv run python scripts/prepare_dataset.py /path/to/videos --output videos.jsonl
 ```
 
 相对路径以 manifest 所在目录为基准解析。每个 `video_id` 必须唯一，视频文件必须存在，`duration_ms` 的单位为毫秒。
+
+## 🧪 质量评估与 QA
+
+将候选标注与人工参考标注进行比较：
+
+```bash
+uv run videocap eval annotations.jsonl references.jsonl \
+  --output report.json --split test
+```
+
+从标注生成有依据的 QA：
+
+```bash
+uv run videocap qa annotations.jsonl --output qa.jsonl --split train
+```
+
+`videocap qa` 默认会在模板题之外加入确定性的时间定位选择题（干扰项取自其他事件边界）；
+传入 `--no-choices` 可关闭。要再加入由 LLM 生成、带事件 ID 和证据帧的短问答题，请提供 LLM
+配置：
+
+```bash
+uv run videocap qa annotations.jsonl --output qa.jsonl \
+  --config configs/videocap.json --generated-questions 4
+```
+
+写入前，每条 QA 都会依据源事件校验 provenance：事件 ID 必须存在，证据帧必须落在引用事件内。
 
 ## TODO
 

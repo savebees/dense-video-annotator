@@ -143,6 +143,23 @@ uv run videocap run videos.jsonl \
 
 When using `pip`, replace `uv run videocap` with `videocap` inside the activated environment.
 
+If a batch is interrupted or some videos fail, rerun with the same run ID and `--resume`:
+
+```bash
+uv run videocap run videos.jsonl \
+  --config configs/videocap.json \
+  --output-root runs \
+  --run-id my-run --resume
+```
+
+`--resume` verifies that the manifest and config have not changed, skips videos already saved in
+`annotations.jsonl`, and retries the rest. Results are rewritten after every video. Events rejected
+by visual boundary review are recorded in `stages/<video_id>/rejected_events.jsonl` without
+failing the rest of the video.
+
+`max_parse_retries` (default `2`, set per model) controls how many times a response that fails
+format validation is sent back to the model together with the validation error.
+
 For Claude Code, Codex, or another coding agent, paste:
 
 > Configure VideoCap in this repository using my OpenAI-compatible VLM and LLM providers and models, keep all API keys in environment variables, generate `videos.jsonl` from my video directory, and run a one-video smoke test.
@@ -163,6 +180,33 @@ The generated UTF-8 JSONL contains one video per line:
 ```
 
 Relative paths are resolved from the manifest directory. Each `video_id` must be unique, each file must exist, and `duration_ms` is expressed in milliseconds.
+
+## 🧪 Quality evaluation and QA
+
+Compare candidate annotations with reviewed references:
+
+```bash
+uv run videocap eval annotations.jsonl references.jsonl \
+  --output report.json --split test
+```
+
+Build grounded QA examples from annotations:
+
+```bash
+uv run videocap qa annotations.jsonl --output qa.jsonl --split train
+```
+
+`videocap qa` adds deterministic temporal-grounding multiple-choice examples (distractors come
+from other event boundaries) alongside the template questions; pass `--no-choices` to omit them.
+To add LLM-written short-answer questions grounded in event IDs and evidence frames, provide an
+LLM config:
+
+```bash
+uv run videocap qa annotations.jsonl --output qa.jsonl \
+  --config configs/videocap.json --generated-questions 4
+```
+
+Every QA example is validated against the source events (known event IDs and in-range evidence frames) before it is written.
 
 ## TODO
 

@@ -76,9 +76,25 @@ class VideoCap:
             (proposal.to_dict() for proposal in proposals),
         )
 
-        events = tuple(
+        reviews = tuple(
             self.vlm.review_event_boundary(sample, proposal, windows) for proposal in proposals
         )
+        rejected = tuple(
+            {
+                "event_id": proposal.event_id,
+                "start_ms": proposal.start_ms,
+                "end_ms": proposal.end_ms,
+                "short_caption": proposal.short_caption,
+                "source_window_ids": list(proposal.source_window_ids),
+                "reason": "inconsistent",
+            }
+            for proposal, review in zip(proposals, reviews, strict=True)
+            if review is None
+        )
+        events = tuple(review for review in reviews if review is not None)
+        atomic_write_jsonl(output_dir / "rejected_events.jsonl", rejected)
+        if not events:
+            raise ValueError("no event proposals survived visual boundary review")
         if any(event.end_ms >= sample.duration_ms for event in events):
             raise ValueError("event boundary falls outside the video")
         atomic_write_jsonl(

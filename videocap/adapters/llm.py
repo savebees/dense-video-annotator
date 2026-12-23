@@ -85,8 +85,11 @@ class LLM:
         captions: Sequence[WindowCaption],
     ) -> tuple[EventProposal, ...]:
         prompt = build_event_proposal_prompt(windows=windows, captions=captions)
-        text = self.chat.complete([{"role": "user", "content": prompt}], max_tokens=1800)
-        return parse_event_proposals(text, windows)
+        return self.chat.complete_parsed(
+            [{"role": "user", "content": prompt}],
+            max_tokens=1800,
+            parse=lambda text: parse_event_proposals(text, windows),
+        )
 
     def merge_global_caption(
         self,
@@ -99,8 +102,10 @@ class LLM:
             window_captions=window_captions,
             events=events,
         )
-        return parse_dimensions(
-            self.chat.complete([{"role": "user", "content": prompt}], max_tokens=2500)
+        return self.chat.complete_parsed(
+            [{"role": "user", "content": prompt}],
+            max_tokens=2500,
+            parse=parse_dimensions,
         )
 
 

@@ -6,7 +6,8 @@ import base64
 import math
 import re
 import subprocess
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from typing import TypeVar
 
 from videocap.adapters import ChatClient
 from videocap.adapters.llm import parse_dimensions
@@ -25,6 +26,12 @@ from videocap.structured import (
     VideoSample,
     WindowCaption,
 )
+
+T = TypeVar("T")
+
+
+class InconsistentBoundary(ValueError):
+    """The model judged a proposed event unsupported by the visual evidence."""
 
 
 def uniform_timestamps(start_ms: int, end_ms: int, count: int) -> tuple[int, ...]:
@@ -91,7 +98,7 @@ def parse_boundary(
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if coarse:
         if lines == ["STATUS: INCONSISTENT", "START_MS: NONE", "END_MS: NONE"]:
-            raise ValueError("visual evidence does not support a coherent event")
+            raise InconsistentBoundary("visual evidence does not support a coherent event")
         if len(lines) != 3 or lines[0] != "STATUS: OK":
             raise ValueError("coarse boundary response has invalid format")
         lines = lines[1:]
@@ -148,15 +155,13 @@ class VLM:
             self._frames[key] = "data:image/jpeg;base64," + base64.b64encode(frame).decode("ascii")
         return self._frames[key]
 
-    def _complete(
+    def _messages(
         self,
         sample: VideoSample,
         prompt: str,
         timestamps: Sequence[int],
         roles: Mapping[int, str] | None = None,
-        *,
-        max_tokens: int = 1500,
-    ) -> str:
+    ) -> list[dict[str, object]]:
         content: list[Mapping[str, object]] = [{"type": "text", "text": prompt}]
         for timestamp in timestamps:
             label = roles[timestamp] if roles else "EVIDENCE"
@@ -166,14 +171,44 @@ class VLM:
                     {"type": "image_url", "image_url": {"url": self._image(sample, timestamp)}},
                 )
             )
+        return [{"role": "user", "content": content}]
+
+    def _complete(
+        self,
+        sample: VideoSample,
+        prompt: str,
+        timestamps: Sequence[int],
+        roles: Mapping[int, str] | None = None,
+        *,
+        max_tokens: int = 1500,
+    ) -> str:
         return self.chat.complete(
-            [{"role": "user", "content": content}],
+            self._messages(sample, prompt, timestamps, roles),
             max_tokens=max_tokens,
         )
 
+    def _complete_parsed(
+        self,
+        sample: VideoSample,
+        prompt: str,
+        timestamps: Sequence[int],
+        parse: Callable[[str], T],
+        roles: Mapping[int, str] | None = None,
+        *,
+        max_tokens: int = 1500,
+    ) -> T:
+        return self.chat.complete_parsed(
+            self._messages(sample, prompt, timestamps, roles),
+            max_tokens=max_tokens,
+            parse=parse,
+        )
+
     def caption_window(self, sample: VideoSample, window: ProcessingWindow) -> WindowCaption:
-        captions = parse_dimensions(
-            self._complete(sample, build_window_caption_prompt(), window.evidence_frames_ms)
+        captions = self._complete_parsed(
+            sample,
+            build_window_caption_prompt(),
+            window.evidence_frames_ms,
+            parse_dimensions,
         )
         return WindowCaption(window.window_id, captions, window.evidence_frames_ms)
 
@@ -182,7 +217,7 @@ class VLM:
         sample: VideoSample,
         event: EventProposal,
         windows: Sequence[ProcessingWindow],
-    ) -> EventWindow:
+    ) -> EventWindow | None:
         by_id = {window.window_id: window for window in windows}
         selected = tuple(by_id[window_id] for window_id in event.source_window_ids)
         coarse_frames, coarse_start, coarse_end = coarse_boundary_frames(event, windows)
@@ -199,20 +234,30 @@ class VLM:
             )
             for timestamp in coarse_frames
         }
-        coarse = parse_boundary(
-            self._complete(
-                sample,
-                build_coarse_event_boundary_prompt(
-                    event_caption=event.short_caption,
-                    windows=selected,
-                ),
-                coarse_frames,
-                coarse_roles,
+
+        def parse_coarse(text: str) -> tuple[int, int] | None:
+            try:
+                return parse_boundary(
+                    text,
+                    start_frames=coarse_start,
+                    end_frames=coarse_end,
+                    coarse=True,
+                )
+            except InconsistentBoundary:
+                return None
+
+        coarse = self._complete_parsed(
+            sample,
+            build_coarse_event_boundary_prompt(
+                event_caption=event.short_caption,
+                windows=selected,
             ),
-            start_frames=coarse_start,
-            end_frames=coarse_end,
-            coarse=True,
+            coarse_frames,
+            parse_coarse,
+            coarse_roles,
         )
+        if coarse is None:
+            return None
 
         fine_frames, fine_start, fine_end = fine_boundary_frames(
             event,
@@ -231,20 +276,21 @@ class VLM:
             )
             for timestamp in fine_frames
         }
-        start_ms, end_ms = parse_boundary(
-            self._complete(
-                sample,
-                build_fine_event_boundary_prompt(
-                    event_caption=event.short_caption,
-                    coarse_start_ms=coarse[0],
-                    coarse_end_ms=coarse[1],
-                ),
-                fine_frames,
-                fine_roles,
+        start_ms, end_ms = self._complete_parsed(
+            sample,
+            build_fine_event_boundary_prompt(
+                event_caption=event.short_caption,
+                coarse_start_ms=coarse[0],
+                coarse_end_ms=coarse[1],
             ),
-            start_frames=fine_start,
-            end_frames=fine_end,
-            coarse=False,
+            fine_frames,
+            lambda text: parse_boundary(
+                text,
+                start_frames=fine_start,
+                end_frames=fine_end,
+                coarse=False,
+            ),
+            fine_roles,
         )
         return EventWindow(event.event_id, start_ms, end_ms, (start_ms, end_ms))
 
@@ -258,6 +304,7 @@ class VLM:
 
 __all__ = [
     "VLM",
+    "InconsistentBoundary",
     "coarse_boundary_frames",
     "fine_boundary_frames",
     "parse_boundary",

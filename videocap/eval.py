@@ -19,9 +19,20 @@ DEFAULT_THRESHOLDS = {
     "hallucination": 0.5,
 }
 
+_CJK_RANGES = (
+    "\u3040-\u30ff"  # Hiragana and Katakana
+    "\u3400-\u4dbf"  # CJK Unified Ideographs Extension A
+    "\u4e00-\u9fff"  # CJK Unified Ideographs
+    "\uf900-\ufaff"  # CJK Compatibility Ideographs
+    "\uac00-\ud7af"  # Hangul syllables
+)
+_TOKEN_PATTERN = re.compile(rf"[{_CJK_RANGES}]|[^\W{_CJK_RANGES}]+", re.UNICODE)
+
 
 def _tokens(text: str) -> Counter[str]:
-    return Counter(re.findall(r"\w+", text.casefold(), flags=re.UNICODE))
+    # CJK text has no word spaces; tokenize those scripts per character so F1
+    # reflects caption similarity instead of matching whole clauses.
+    return Counter(token.casefold() for token in _TOKEN_PATTERN.findall(text))
 
 
 def _overlap(candidate: Counter[str], reference: Counter[str]) -> int:
@@ -46,8 +57,7 @@ def _f1(candidate: str, reference: str) -> float:
 def _interval_iou(left: Mapping[str, Any], right: Mapping[str, Any]) -> float:
     intersection = max(
         0,
-        min(left["end_ms"], right["end_ms"])
-        - max(left["start_ms"], right["start_ms"]),
+        min(left["end_ms"], right["end_ms"]) - max(left["start_ms"], right["start_ms"]),
     )
     union = max(left["end_ms"], right["end_ms"]) - min(left["start_ms"], right["start_ms"])
     return intersection / union if union else 0.0

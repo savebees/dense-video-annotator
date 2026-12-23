@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from videocap.config import PipelineConfig
 from videocap.pipeline import VideoCap, processing_windows
 from videocap.structured import (
@@ -98,4 +100,75 @@ def test_pipeline_writes_only_real_annotation_stages(tmp_path):
         "event_boundaries.jsonl",
         "event_captions.jsonl",
         "global_caption.json",
+        "rejected_events.jsonl",
     }
+
+
+class MultiEventLLM(FakeLLM):
+    def propose_events(self, windows, captions):
+        return tuple(
+            EventProposal(
+                f"event_{index:04d}",
+                (window.window_id,),
+                f"Activity {index}.",
+                window.start_ms,
+                window.end_ms,
+            )
+            for index, window in enumerate(windows[:2])
+        )
+
+
+class RejectingVLM(FakeVLM):
+    def __init__(self, rejected_event_ids):
+        self.rejected_event_ids = set(rejected_event_ids)
+
+    def review_event_boundary(self, sample, proposal, windows):
+        if proposal.event_id in self.rejected_event_ids:
+            return None
+        return super().review_event_boundary(sample, proposal, windows)
+
+
+def _two_window_pipeline(tmp_path, rejected_event_ids):
+    video = tmp_path / "video.mp4"
+    video.write_bytes(b"fixture")
+    sample = VideoSample("demo", video, 8_000)
+    pipeline = VideoCap(
+        RejectingVLM(rejected_event_ids),
+        MultiEventLLM(),
+        PipelineConfig(window_ms=4_000, overlap_ms=0, evidence_frames=3),
+    )
+    return pipeline, sample
+
+
+def test_rejected_event_is_recorded_without_failing_the_video(tmp_path):
+    pipeline, sample = _two_window_pipeline(tmp_path, {"event_0000"})
+
+    record = pipeline.process(sample, tmp_path / "stages")
+
+    assert [event["event_id"] for event in record["events"]] == ["event_0001"]
+    rejected = [
+        json.loads(line)
+        for line in (
+            (tmp_path / "stages/rejected_events.jsonl").read_text(encoding="utf-8").splitlines()
+        )
+    ]
+    assert rejected == [
+        {
+            "event_id": "event_0000",
+            "start_ms": 0,
+            "end_ms": 4_000,
+            "short_caption": "Activity 0.",
+            "source_window_ids": ["W0001"],
+            "reason": "inconsistent",
+        }
+    ]
+
+
+def test_pipeline_fails_only_when_every_event_is_rejected(tmp_path):
+    pipeline, sample = _two_window_pipeline(tmp_path, {"event_0000", "event_0001"})
+
+    with pytest.raises(ValueError, match="survived visual boundary review"):
+        pipeline.process(sample, tmp_path / "stages")
+
+    rejected = (tmp_path / "stages/rejected_events.jsonl").read_text(encoding="utf-8")
+    assert len(rejected.splitlines()) == 2

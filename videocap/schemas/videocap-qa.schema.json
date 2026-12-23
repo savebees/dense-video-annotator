@@ -19,6 +19,12 @@
           "task": {"type": "string", "minLength": 1},
           "question": {"type": "string", "minLength": 1},
           "answer": {"type": "string", "minLength": 1},
+          "choices": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1},
+            "minItems": 2,
+            "maxItems": 8
+          },
           "provenance": {
             "type": "object",
             "required": ["event_ids", "evidence_frames_ms"],

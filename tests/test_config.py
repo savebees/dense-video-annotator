@@ -44,3 +44,25 @@ def test_pipeline_config_rejects_invalid_overlap():
                 "llm": {"base_url": "x", "api_key_env": "X", "model": "x"},
             }
         )
+
+
+def test_config_keeps_parse_retry_budget_per_model():
+    config = Config.from_dict(
+        {
+            "vlm": {
+                "base_url": "https://vision.example/v1",
+                "api_key_env": "VISA_KEY",
+                "model": "vision-model",
+                "max_parse_retries": 1,
+            },
+            "llm": {
+                "base_url": "https://text.example/v1",
+                "api_key_env": "TEXT_KEY",
+                "model": "text-model",
+            },
+        }
+    )
+
+    assert config.vlm.max_parse_retries == 1
+    assert config.llm.max_parse_retries == 2
+    assert config.to_dict()["vlm"]["max_parse_retries"] == 1

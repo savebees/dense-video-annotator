@@ -14,8 +14,9 @@ from videocap.dataset import load_manifest
 from videocap.eval import evaluate_dataset
 from videocap.io import atomic_write_json, atomic_write_jsonl
 from videocap.pipeline import VideoCap
-from videocap.qa import derive_qa
+from videocap.qa import build_qa_record, generate_qa, validate_qa_provenance
 from videocap.runner import run
+from videocap.schema import validate_qa_record
 
 
 def _read_jsonl(path: str) -> list[dict[str, Any]]:
@@ -41,6 +42,11 @@ def _parser() -> argparse.ArgumentParser:
     command.add_argument("--config", required=True)
     command.add_argument("--output-root", default="runs")
     command.add_argument("--run-id")
+    command.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume an existing --run-id after verifying manifest and config hashes",
+    )
     evaluate = subcommands.add_parser("eval", help="Evaluate annotations against references")
     evaluate.add_argument("candidates")
     evaluate.add_argument("references")
@@ -50,6 +56,22 @@ def _parser() -> argparse.ArgumentParser:
     qa.add_argument("annotations")
     qa.add_argument("--output", required=True)
     qa.add_argument("--split", default="unspecified")
+    qa.add_argument(
+        "--no-choices",
+        action="store_true",
+        help="Omit the deterministic temporal-grounding multiple-choice examples",
+    )
+    qa.add_argument(
+        "--config",
+        help="LLM config used to add generated short-answer questions",
+    )
+    qa.add_argument(
+        "--generated-questions",
+        type=int,
+        default=4,
+        metavar="N",
+        help="Number of LLM-generated questions per video when --config is set",
+    )
     return parser
 
 
@@ -66,6 +88,7 @@ def main(argv: list[str] | None = None) -> int:
             args.manifest,
             args.output_root,
             run_id=args.run_id,
+            resume=args.resume,
         )
         print(result.run_dir)
         return 0
@@ -80,9 +103,31 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "qa":
         records = _read_jsonl(args.annotations)
+        if args.generated_questions < 1:
+            raise ValueError("--generated-questions must be positive")
+        llm = LLM(Config.load(args.config).llm) if args.config else None
+        output_records: list[dict[str, Any]] = []
+        for record in records:
+            document = build_qa_record(
+                record,
+                split=args.split,
+                include_choices=not args.no_choices,
+            )
+            if llm is not None:
+                document["examples"].extend(
+                    generate_qa(
+                        record,
+                        llm,
+                        split=args.split,
+                        count=args.generated_questions,
+                    )["examples"]
+                )
+            validate_qa_provenance(document, record)
+            validate_qa_record(document)
+            output_records.append(document)
         atomic_write_jsonl(
             Path(args.output).expanduser(),
-            (derive_qa(record, split=args.split) for record in records),
+            output_records,
         )
         print(args.output)
         return 0
