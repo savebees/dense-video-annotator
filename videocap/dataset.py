@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from videocap.media import DURATION_TOLERANCE_MS, check_video_duration
 from videocap.structured import VideoSample
 
 
@@ -18,7 +19,16 @@ def load_manifest(
     path: str | Path,
     *,
     require_video_files: bool = True,
+    verify_durations: bool = False,
+    duration_tolerance_ms: int = DURATION_TOLERANCE_MS,
 ) -> tuple[VideoSample, ...]:
+    """Load and validate a JSONL manifest.
+
+    When ``verify_durations`` is enabled (the ``videocap run`` CLI does this), every
+    video is probed with ``ffprobe`` and a mismatch with ``duration_ms`` raises
+    :class:`videocap.media.MediaProbeError` before any model calls are made.
+    """
+
     manifest = Path(path).expanduser().resolve()
     samples: list[VideoSample] = []
     video_ids: set[str] = set()
@@ -54,6 +64,13 @@ def load_manifest(
                 ) from exc
     if not samples:
         raise ValueError(f"manifest contains no videos: {manifest}")
+    if verify_durations:
+        for sample in samples:
+            check_video_duration(
+                sample.video_path,
+                sample.duration_ms,
+                tolerance_ms=duration_tolerance_ms,
+            )
     return tuple(samples)
 
 

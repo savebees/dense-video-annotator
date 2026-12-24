@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -12,9 +14,10 @@ from videocap.adapters.vlm import VLM
 from videocap.config import Config
 from videocap.dataset import load_manifest
 from videocap.eval import ReferenceSet, evaluate_dataset, evaluate_references
-from videocap.io import atomic_write_json, atomic_write_jsonl
+from videocap.io import atomic_write_json, atomic_write_jsonl, atomic_write_text
 from videocap.pipeline import VideoCap
-from videocap.qa import build_qa_record, generate_qa, validate_qa_provenance
+from videocap.qa import build_qa_record, generate_qa, qa_quality_report, validate_qa_provenance
+from videocap.report import render_report
 from videocap.runner import run
 from videocap.schema import validate_qa_record
 
@@ -32,6 +35,33 @@ def _read_jsonl(path: str) -> list[dict[str, Any]]:
     if not records:
         raise ValueError(f"JSONL file contains no records: {path}")
     return records
+
+
+def _format_run_report(result: Any) -> str:
+    """Human-readable failure breakdown printed after a run."""
+
+    summary = result.summary
+    lines = [
+        f"run {summary['run_id']}: {summary['succeeded']}/{summary['videos']} videos succeeded, "
+        f"{summary['failed']} failed"
+    ]
+    failure_summary = summary.get("failures", {})
+    if summary["failed"] and isinstance(failure_summary, Mapping):
+        by_stage = failure_summary.get("by_stage", {})
+        if by_stage:
+            lines.append(
+                "failed by stage: "
+                + ", ".join(f"{stage} x{count}" for stage, count in by_stage.items())
+            )
+        by_error = failure_summary.get("by_error_type", {})
+        if by_error:
+            lines.append(
+                "failed by error type: "
+                + ", ".join(f"{error} x{count}" for error, count in by_error.items())
+            )
+        details_path = Path(result.run_dir) / "failures.jsonl"
+        lines.append(f"details: {details_path} (rerun with --resume to retry failed videos)")
+    return "\n".join(lines)
 
 
 def _reference_sets(specs: list[str]) -> list[ReferenceSet]:
@@ -73,6 +103,12 @@ def _parser() -> argparse.ArgumentParser:
     )
     evaluate.add_argument("--output", required=True)
     evaluate.add_argument("--split", default="unspecified")
+    evaluate.add_argument(
+        "--format",
+        choices=("json", "csv", "markdown"),
+        default="json",
+        help="Report format written to --output (default: json)",
+    )
     qa = subcommands.add_parser("qa", help="Derive grounded QA examples from annotations")
     qa.add_argument("annotations")
     qa.add_argument("--output", required=True)
@@ -93,6 +129,10 @@ def _parser() -> argparse.ArgumentParser:
         metavar="N",
         help="Number of LLM-generated questions per video when --config is set",
     )
+    qa.add_argument(
+        "--report",
+        help="Optional path for per-example answer-grounding scores and duplicate detection",
+    )
     return parser
 
 
@@ -100,7 +140,7 @@ def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     if args.command == "run":
         config = Config.load(args.config)
-        samples = load_manifest(args.manifest)
+        samples = load_manifest(args.manifest, verify_durations=True)
         pipeline = VideoCap(VLM(config.vlm), LLM(config.llm), config.pipeline)
         result = run(
             pipeline,
@@ -112,6 +152,7 @@ def main(argv: list[str] | None = None) -> int:
             resume=args.resume,
         )
         print(result.run_dir)
+        print(_format_run_report(result), file=sys.stderr)
         return 0
     if args.command == "eval":
         candidates = _read_jsonl(args.candidates)
@@ -124,7 +165,11 @@ def main(argv: list[str] | None = None) -> int:
             )
         else:
             report = evaluate_references(candidates, reference_sets, split=args.split)
-        atomic_write_json(Path(args.output).expanduser(), report)
+        output_path = Path(args.output).expanduser()
+        if args.format == "json":
+            atomic_write_json(output_path, report)
+        else:
+            atomic_write_text(output_path, render_report(report, args.format))
         print(args.output)
         return 0
     if args.command == "qa":
@@ -155,6 +200,19 @@ def main(argv: list[str] | None = None) -> int:
             Path(args.output).expanduser(),
             output_records,
         )
+        if args.report:
+            quality = {
+                "schema_version": "videocap-qa-report/v0.1",
+                "videos": [
+                    {
+                        "video_id": document["video_id"],
+                        "split": document["split"],
+                        **qa_quality_report(document, record),
+                    }
+                    for record, document in zip(records, output_records, strict=True)
+                ],
+            }
+            atomic_write_json(Path(args.report).expanduser(), quality)
         print(args.output)
         return 0
     raise AssertionError(f"unknown command: {args.command}")

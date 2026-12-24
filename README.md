@@ -116,7 +116,7 @@ video-eval evaluates annotation quality against reviewed references using five-d
 
 ## 🚀 Quick start
 
-VideoCap requires Python 3.10+, `ffmpeg`, and OpenAI-compatible VLM and LLM endpoints. Clone the repository, then install it with `uv`:
+VideoCap requires Python 3.10+, `ffmpeg` (with `ffprobe` on `PATH`), and OpenAI-compatible VLM and LLM endpoints. Clone the repository, then install it with `uv`:
 
 ```bash
 git clone https://github.com/savebees/dense-video-annotator.git
@@ -152,10 +152,20 @@ uv run videocap run videos.jsonl \
   --run-id my-run --resume
 ```
 
+`videocap run` first probes every video with `ffprobe` and stops before any model call when a
+manifest `duration_ms` differs from the video stream duration by more than 500 ms. This catches
+hand-edited or stale manifests before spending API budget.
+
 `--resume` verifies that the manifest and config have not changed, skips videos already saved in
 `annotations.jsonl`, and retries the rest. Results are rewritten after every video. Events rejected
 by visual boundary review are recorded in `stages/<video_id>/rejected_events.jsonl` without
 failing the rest of the video.
+
+Each entry in `failures.jsonl` records the failing `stage` (`window_caption`, `event_proposal`,
+`boundary_review`, `event_caption`, `global_caption`, or `unknown`), the error type, and the
+message. After a run, the failure counts by stage and error type are printed to stderr and stored
+under `failures` in `summary.json` (and `summary["failures"]` from the API). Use the breakdown to
+decide whether to fix config or prompt issues or simply `--resume`.
 
 `max_parse_retries` (default `2`, set per model) controls how many times a response that fails
 format validation is sent back to the model together with the validation error.
@@ -210,6 +220,11 @@ for every reference, plus a per-metric comparison that states whether higher or 
 better and names the winning reference (ties have `winner: null`). All references must cover
 the same `video_id` set as the candidates.
 
+For quick review or reports, pass `--format csv` or `--format markdown` to write a table instead
+of JSON. Both single-reference and multi-reference runs are supported: CSV rows are tagged with
+`kind` (`video`, `aggregate`, or `reference`), and the Markdown output lists the best reference
+per metric for multi-reference runs. JSON remains the lossless format with full provenance.
+
 Build grounded QA examples from annotations:
 
 ```bash
@@ -226,12 +241,21 @@ uv run videocap qa annotations.jsonl --output qa.jsonl \
   --config configs/videocap.json --generated-questions 4
 ```
 
+Generated questions are retried when they duplicate the temporal template questions, repeat
+another question in the same response, or when the answer's token F1 against its cited event
+captions is below `QA_ANSWER_F1_MIN` (0.5). This catches answers that drift from the cited
+evidence, but it is a lexical check, not semantic verification. Pass `--report qa-report.json`
+to write per-example `answer_grounding_f1` scores and `duplicate_questions` for review.
+
 Every QA example is validated against the source events (known event IDs and in-range evidence frames) before it is written.
 
 ## TODO
 
 - [x] Complete video-eval with configurable reference-based metrics and reproducible dataset-level quality reports.
-- [ ] Complete video-qa with grounded question-answer generation.
+- [x] Grounded QA generation: deterministic template questions and multiple-choice grounding,
+  plus LLM-generated short answers validated for provenance, lexical grounding, and duplicates.
+- [ ] Semantic evaluation of QA answers (the current grounding check is lexical F1 only) and a
+  recorded VLM QA smoke test.
 
 ## 🩷 Acknowledgement
 

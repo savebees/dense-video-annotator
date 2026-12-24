@@ -116,7 +116,7 @@ video-eval 使用五维 caption F1、事件边界 IoU、事件 caption F1、时�
 
 ## 🚀 快速开始
 
-VideoCap 需要 Python 3.10+、`ffmpeg`，以及 OpenAI-compatible VLM 和 LLM 接口。克隆仓库后，使用 `uv` 安装：
+VideoCap 需要 Python 3.10+、`ffmpeg`（且 `ffprobe` 在 `PATH` 中），以及 OpenAI-compatible VLM 和 LLM 接口。克隆仓库后，使用 `uv` 安装：
 
 ```bash
 git clone https://github.com/savebees/dense-video-annotator.git
@@ -152,9 +152,18 @@ uv run videocap run videos.jsonl \
   --run-id my-run --resume
 ```
 
+`videocap run` 会先用 `ffprobe` 检查所有视频：当 manifest 中的 `duration_ms` 与视频流实际时长相
+差超过 500 ms 时，在发起任何模型调用前直接失败，避免花掉 API 预算才发现 manifest 过期或手改
+错误。
+
 `--resume` 会校验 manifest 和 config 是否与上次一致，跳过已写入 `annotations.jsonl` 的视频，
 只重跑其余视频；每处理完一个视频就会刷新结果。被边界审查拒绝的事件会记入
 `stages/<video_id>/rejected_events.jsonl`，不会导致整条视频失败。
+
+`failures.jsonl` 中每条失败记录都带有出错的 `stage`（`window_caption`、`event_proposal`、
+`boundary_review`、`event_caption`、`global_caption` 或 `unknown`）、错误类型与消息。每轮运行
+结束时会按阶段和错误类型统计失败数并打印到 stderr，同时写入 `summary.json` 的 `failures`
+（API 中为 `summary["failures"]`），便于判断要先修配置/prompt 还是直接 `--resume`。
 
 `max_parse_retries`（默认 `2`，按模型配置）控制格式校验失败时，将错误信息回传给模型并重试的
 次数。
@@ -206,6 +215,10 @@ uv run videocap eval annotations.jsonl \
 的高低方向与胜出参考（并列时 `winner` 为 `null`）。所有参考必须与候选标注覆盖相同的
 `video_id` 集合。
 
+给评估命令再加 `--format csv` 或 `--format markdown`，即可输出表格替代 JSON，适合贴进报告。
+单参考和多参考都支持：CSV 用 `kind` 列（`video`、`aggregate` 或 `reference`）区分行类型，
+Markdown 在多参考时会列出每项指标的最佳参考。JSON 仍是保留完整信息的格式。
+
 从标注生成有依据的 QA：
 
 ```bash
@@ -221,12 +234,19 @@ uv run videocap qa annotations.jsonl --output qa.jsonl \
   --config configs/videocap.json --generated-questions 4
 ```
 
+生成的题目如果与时间定位模板题重复、同批内问题重复，或答案与其引用事件 caption 的 token
+F1 低于 `QA_ANSWER_F1_MIN`（0.5），会被拒绝并回传给模型重试。这能拦住明显偏离证据的答案，
+但只是词汇层面的检查，并非语义验证。加 `--report qa-report.json` 可输出每条题目的
+`answer_grounding_f1` 分数与 `duplicate_questions` 供人工复核。
+
 写入前，每条 QA 都会依据源事件校验 provenance：事件 ID 必须存在，证据帧必须落在引用事件内。
 
 ## TODO
 
 - [x] 完成 video-eval，支持可配置的参考标注评估指标和可复现的数据集级质量报告。
-- [ ] 完成 video-qa，支持保留事件与证据帧来源的 grounded QA 数据生成。
+- [x] Grounded QA 生成：确定性模板题、时间定位选择题，以及带来源校验、词汇 grounding 与去重
+  检查的 LLM 短问答。
+- [ ] QA 答案的语义评估（当前 grounding 仅做词面 F1）与一次真实的 VLM QA smoke test 记录。
 
 ## 🩷 致谢
 

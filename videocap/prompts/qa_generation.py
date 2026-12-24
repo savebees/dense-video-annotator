@@ -13,7 +13,10 @@ VideoCap annotation below.
 Use only facts stated in CAPTIONS and TIMELINE. Never invent objects, actions, counts, or
 timestamps. Questions should require temporal reasoning, causal reasoning, action ordering,
 scene or camera understanding, or synthesis across events; do not simply ask for an event
-caption. Keep every answer short and literal: one sentence or one exact time range.
+caption and do not ask "What happens from START to END ms?" style template questions. Keep every
+answer short and literal: one sentence or one exact time range. Keep the answer wording close to
+the cited event captions (they are checked for token overlap) while restating the fact in
+response to the question; do not paraphrase it away or answer with a bare pronoun.
 
 For each example:
 - task: one of event_understanding, temporal_reasoning, causal_reasoning, action_recognition,

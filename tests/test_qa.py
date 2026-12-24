@@ -4,6 +4,7 @@ import pytest
 
 from videocap.cli import main
 from videocap.qa import (
+    QA_ANSWER_F1_MIN,
     build_qa_record,
     derive_choice_qa,
     derive_qa,
@@ -203,7 +204,7 @@ def test_generate_qa_wraps_validated_examples_and_keeps_provenance():
             {
                 "task": "causal_reasoning",
                 "question": "Why does the rabbit leave its burrow?",
-                "answer": "It wants to enter the meadow.",
+                "answer": "The rabbit wakes up, then walks into a meadow.",
                 "event_ids": ["event_0000", "event_0001"],
                 "evidence_frames_ms": [1_500],
             }
@@ -220,7 +221,7 @@ def test_generate_qa_wraps_validated_examples_and_keeps_provenance():
             "qa_id": "demo__generated_0000",
             "task": "causal_reasoning",
             "question": "Why does the rabbit leave its burrow?",
-            "answer": "It wants to enter the meadow.",
+            "answer": "The rabbit wakes up, then walks into a meadow.",
             "provenance": {
                 "event_ids": ["event_0000", "event_0001"],
                 "evidence_frames_ms": [1_500],
@@ -268,3 +269,102 @@ def test_qa_cli_little_flags(tmp_path):
 
     with pytest.raises(ValueError, match="generated-questions"):
         main(["qa", str(source), "--output", str(output), "--generated-questions", "0"])
+
+
+def _generated(**overrides):
+    item = {
+        "task": "temporal_reasoning",
+        "question": "What happens after the rabbit wakes up?",
+        "answer": "The rabbit walks into a meadow.",
+        "event_ids": ["event_0001"],
+        "evidence_frames_ms": [5_500],
+    }
+    item.update(overrides)
+    return item
+
+
+def test_generated_answer_must_be_supported_by_cited_event_captions():
+    record = _two_event_record()
+    with pytest.raises(ValueError, match="not supported by its cited events"):
+        parse_generated_qa(
+            json.dumps([_generated(answer="An elephant juggles flaming swords.")]), record
+        )
+
+    # Broadening provenance to all events makes the same answer supported again.
+    parsed = parse_generated_qa(
+        json.dumps([_generated(event_ids=["event_0000", "event_0001"])]), record
+    )
+    assert parsed[0]["event_ids"] == ["event_0000", "event_0001"]
+
+
+def test_generated_question_must_not_duplicate_the_temporal_template():
+    record = _two_event_record()
+    with pytest.raises(ValueError, match="template"):
+        parse_generated_qa(
+            json.dumps([_generated(question="What happens from 5000 ms to 8000 ms?")]), record
+        )
+
+
+def test_generated_questions_are_deduplicated_after_normalization():
+    record = _two_event_record()
+    first = _generated(question="What does the rabbit do at 5 seconds?")
+    second = _generated(question="  what   DOES the rabbit do at 5 seconds?  ")
+    with pytest.raises(ValueError, match="repeats a question"):
+        parse_generated_qa(json.dumps([first, second]), record)
+
+
+def test_grounding_threshold_is_a_constant_and_partial_overlap_passes():
+    record = _two_event_record()
+    answer = "The rabbit walks into the woods and meadow."
+    source = "The rabbit walks into a meadow."
+    from videocap.eval import _f1
+
+    assert _f1(answer, source) >= QA_ANSWER_F1_MIN
+    parsed = parse_generated_qa(json.dumps([_generated(answer=answer)]), record)
+    assert parsed[0]["answer"] == answer
+
+
+def test_qa_prompt_states_the_grounding_and_template_rules():
+    from videocap.prompts import build_qa_generation_prompt
+
+    prompt = build_qa_generation_prompt(_two_event_record(), count=3)
+    assert "token overlap" in prompt
+    assert "do not ask" in prompt and "template" in prompt
+    assert "Write exactly 3 distinct examples." in prompt
+
+
+def test_qa_quality_report_scores_answers_and_flags_duplicate_questions():
+    from videocap.qa import qa_quality_report
+
+    record = _two_event_record()
+    document = build_qa_record(record)
+    # Two template answers repeat the global short caption; the grounding score reflects the
+    # overlap with the cited event captions, so it is low for the template questions.
+    report = qa_quality_report(document, record)
+    assert report["examples"] == len(document["examples"])
+    assert set(report["answer_grounding_f1"]) == {e["qa_id"] for e in document["examples"]}
+    all_scores = report["answer_grounding_f1"].values()
+    assert all(0.0 <= score <= 1.0 for score in all_scores)
+
+    duplicated = {**document, "examples": [*document["examples"], dict(document["examples"][0])]}
+    assert qa_quality_report(duplicated, record)["duplicate_questions"] == [
+        document["examples"][0]["qa_id"]
+    ]
+
+
+def test_qa_cli_writes_the_optional_quality_report(tmp_path):
+    source = tmp_path / "annotations.jsonl"
+    source.write_text(json.dumps(_two_event_record()) + "\n", encoding="utf-8")
+    output = tmp_path / "qa.jsonl"
+    report_path = tmp_path / "qa-report.json"
+
+    assert main(["qa", str(source), "--output", str(output), "--report", str(report_path)]) == 0
+
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["schema_version"] == "videocap-qa-report/v0.1"
+    assert len(report["videos"]) == 1
+    video = report["videos"][0]
+    assert video["video_id"] == "demo"
+    assert video["examples"] > 0
+    assert isinstance(video["answer_grounding_f1"], dict)
+    assert video["duplicate_questions"] == []

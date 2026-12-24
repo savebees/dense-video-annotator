@@ -3,7 +3,7 @@ import json
 import pytest
 
 from videocap.config import PipelineConfig
-from videocap.pipeline import VideoCap, processing_windows
+from videocap.pipeline import PipelineStageError, VideoCap, processing_windows
 from videocap.structured import (
     DIMENSIONS,
     EventCaption,
@@ -167,8 +167,9 @@ def test_rejected_event_is_recorded_without_failing_the_video(tmp_path):
 def test_pipeline_fails_only_when_every_event_is_rejected(tmp_path):
     pipeline, sample = _two_window_pipeline(tmp_path, {"event_0000", "event_0001"})
 
-    with pytest.raises(ValueError, match="survived visual boundary review"):
+    with pytest.raises(PipelineStageError, match="survived visual boundary review") as info:
         pipeline.process(sample, tmp_path / "stages")
+    assert info.value.stage == "boundary_review"
 
     rejected = (tmp_path / "stages/rejected_events.jsonl").read_text(encoding="utf-8")
     assert len(rejected.splitlines()) == 2

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +45,15 @@ def processing_windows(
     return tuple(windows)
 
 
+class PipelineStageError(RuntimeError):
+    """A pipeline stage failed; ``stage`` names the stage that raised."""
+
+    def __init__(self, stage: str, cause: BaseException) -> None:
+        super().__init__(str(cause))
+        self.stage = stage
+        self.cause = cause
+
+
 class VideoCap:
     version = "0.2.0"
 
@@ -52,33 +62,47 @@ class VideoCap:
         self.llm = llm
         self.config = config
 
+    @staticmethod
+    @contextmanager
+    def _stage(name: str) -> Any:
+        try:
+            yield
+        except PipelineStageError:
+            raise
+        except Exception as exc:
+            raise PipelineStageError(name, exc) from exc
+
     def process(self, sample: VideoSample, output_dir: Path) -> Mapping[str, Any]:
         """Annotate one video and retain each inspectable stage."""
 
         output_dir.mkdir(parents=True, exist_ok=False)
-        windows = processing_windows(sample.duration_ms, self.config)
-        atomic_write_jsonl(
-            output_dir / "processing_windows.jsonl",
-            (window.to_dict() for window in windows),
-        )
+        with self._stage("planning"):
+            windows = processing_windows(sample.duration_ms, self.config)
+            atomic_write_jsonl(
+                output_dir / "processing_windows.jsonl",
+                (window.to_dict() for window in windows),
+            )
 
-        window_captions = tuple(self.vlm.caption_window(sample, window) for window in windows)
-        atomic_write_jsonl(
-            output_dir / "window_captions.jsonl",
-            (caption.to_dict() for caption in window_captions),
-        )
+        with self._stage("window_caption"):
+            window_captions = tuple(self.vlm.caption_window(sample, window) for window in windows)
+            atomic_write_jsonl(
+                output_dir / "window_captions.jsonl",
+                (caption.to_dict() for caption in window_captions),
+            )
 
-        proposals = self.llm.propose_events(windows, window_captions)
-        if not proposals:
-            raise ValueError("LLM returned no event proposals")
-        atomic_write_jsonl(
-            output_dir / "event_proposals.jsonl",
-            (proposal.to_dict() for proposal in proposals),
-        )
+        with self._stage("event_proposal"):
+            proposals = self.llm.propose_events(windows, window_captions)
+            if not proposals:
+                raise ValueError("LLM returned no event proposals")
+            atomic_write_jsonl(
+                output_dir / "event_proposals.jsonl",
+                (proposal.to_dict() for proposal in proposals),
+            )
 
-        reviews = tuple(
-            self.vlm.review_event_boundary(sample, proposal, windows) for proposal in proposals
-        )
+        with self._stage("boundary_review"):
+            reviews = tuple(
+                self.vlm.review_event_boundary(sample, proposal, windows) for proposal in proposals
+            )
         rejected = tuple(
             {
                 "event_id": proposal.event_id,
@@ -93,30 +117,33 @@ class VideoCap:
         )
         events = tuple(review for review in reviews if review is not None)
         atomic_write_jsonl(output_dir / "rejected_events.jsonl", rejected)
-        if not events:
-            raise ValueError("no event proposals survived visual boundary review")
-        if any(event.end_ms >= sample.duration_ms for event in events):
-            raise ValueError("event boundary falls outside the video")
-        atomic_write_jsonl(
-            output_dir / "event_boundaries.jsonl",
-            (event.to_dict() for event in events),
-        )
+        with self._stage("boundary_review"):
+            if not events:
+                raise ValueError("no event proposals survived visual boundary review")
+            if any(event.end_ms >= sample.duration_ms for event in events):
+                raise ValueError("event boundary falls outside the video")
+            atomic_write_jsonl(
+                output_dir / "event_boundaries.jsonl",
+                (event.to_dict() for event in events),
+            )
 
-        event_captions = tuple(self.vlm.caption_event(sample, event) for event in events)
-        atomic_write_jsonl(
-            output_dir / "event_captions.jsonl",
-            (caption.to_dict() for caption in event_captions),
-        )
+        with self._stage("event_caption"):
+            event_captions = tuple(self.vlm.caption_event(sample, event) for event in events)
+            atomic_write_jsonl(
+                output_dir / "event_captions.jsonl",
+                (caption.to_dict() for caption in event_captions),
+            )
 
-        global_captions = self.llm.merge_global_caption(
-            windows,
-            window_captions,
-            event_captions,
-        )
-        atomic_write_json(
-            output_dir / "global_caption.json",
-            {"captions": dict(global_captions)},
-        )
+        with self._stage("global_caption"):
+            global_captions = self.llm.merge_global_caption(
+                windows,
+                window_captions,
+                event_captions,
+            )
+            atomic_write_json(
+                output_dir / "global_caption.json",
+                {"captions": dict(global_captions)},
+            )
 
         record = {
             "schema_version": "videocap/v0.2",
@@ -138,4 +165,4 @@ class VideoCap:
         return record
 
 
-__all__ = ["VideoCap", "processing_windows"]
+__all__ = ["PipelineStageError", "VideoCap", "processing_windows"]

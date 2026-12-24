@@ -41,6 +41,20 @@ GENERATED_QA_TASKS = (
     "camera_understanding",
 )
 
+QA_ANSWER_F1_MIN = 0.5
+"""Minimum token F1 between a generated answer and its cited source text."""
+
+_JA_QUESTION_PREFIX = "what happens from"
+"""
+The evaluator's own templates ("What happens from 0 ms to 5000 ms?" and the multiple-choice
+range question) already cover verbatim recitation; an LLM question that duplicates one is
+rejected so the generated set adds information instead of reskinning the template.
+"""
+
+
+def _normalized(text: str) -> str:
+    return " ".join(text.casefold().split())
+
 
 def derive_qa(record: Mapping[str, Any], *, split: str = "unspecified") -> dict[str, Any]:
     """Create deterministic QA examples with annotation-level provenance."""
@@ -177,6 +191,15 @@ def _generated_items(text: str) -> list[Any]:
     return items
 
 
+def _answer_f1(answer: str, events: list[Mapping[str, Any]]) -> float:
+    """Token F1 between a generated answer and the captions of its cited events."""
+
+    from videocap.eval import _f1
+
+    source_text = " ".join(event["caption"] for event in events)
+    return _f1(answer, source_text)
+
+
 def parse_generated_qa(text: str, record: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Parse and validate LLM-written questions against the source annotation."""
 
@@ -217,10 +240,18 @@ def parse_generated_qa(text: str, record: Mapping[str, Any]) -> list[dict[str, A
                     "the referenced events"
                 )
             frames.append(frame)
-        normalized_question = " ".join(question.casefold().split())
+        normalized_question = _normalized(question)
+        if normalized_question.startswith(_JA_QUESTION_PREFIX):
+            raise ValueError(f"generated QA item {index} duplicates the temporal template question")
         if normalized_question in seen_questions:
             raise ValueError(f"generated QA item {index} repeats a question")
         seen_questions.add(normalized_question)
+        grounded = _answer_f1(answer, cited)
+        if grounded < QA_ANSWER_F1_MIN:
+            raise ValueError(
+                f"generated QA item {index} answer is not supported by its cited events: "
+                f"token F1 {grounded:.2f} < {QA_ANSWER_F1_MIN:.2f}"
+            )
         parsed.append(
             {
                 "task": task,
@@ -249,6 +280,29 @@ def validate_qa_provenance(document: Mapping[str, Any], record: Mapping[str, Any
                 raise ValueError(
                     f"QA example {index} evidence frame {frame} is outside its referenced events"
                 )
+
+
+def qa_quality_report(document: Mapping[str, Any], record: Mapping[str, Any]) -> dict[str, Any]:
+    """Return per-example grounding scores and duplicate counts for a QA document."""
+
+    events = {event["event_id"]: event for event in record["events"]}
+    scores: dict[str, float] = {}
+    seen_questions: dict[str, str] = {}
+    duplicates: list[str] = []
+    for example in document["examples"]:
+        qa_id = example["qa_id"]
+        cited = [events[event_id] for event_id in example["provenance"]["event_ids"]]
+        scores[qa_id] = round(_answer_f1(example["answer"], cited), 4)
+        key = _normalized(example["question"])
+        if key in seen_questions:
+            duplicates.append(qa_id)
+        else:
+            seen_questions[key] = qa_id
+    return {
+        "examples": len(document["examples"]),
+        "answer_grounding_f1": scores,
+        "duplicate_questions": duplicates,
+    }
 
 
 def generate_qa(
@@ -296,5 +350,6 @@ __all__ = [
     "derive_qa",
     "generate_qa",
     "parse_generated_qa",
+    "qa_quality_report",
     "validate_qa_provenance",
 ]

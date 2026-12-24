@@ -5,58 +5,13 @@ from __future__ import annotations
 
 import argparse
 import os
-import subprocess
 from pathlib import Path
 
 from videocap.dataset import load_manifest
 from videocap.io import atomic_write_jsonl
+from videocap.media import video_duration_ms
 
 VIDEO_SUFFIXES = {".avi", ".m4v", ".mkv", ".mov", ".mp4", ".webm"}
-
-
-def _duration_ms(video_path: Path) -> int:
-    result = subprocess.run(
-        [
-            "ffprobe",
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=duration",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-            str(video_path),
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    duration = result.stdout.strip()
-    if duration != "N/A":
-        return round(float(duration) * 1_000)
-
-    packets = subprocess.run(
-        [
-            "ffprobe",
-            "-v",
-            "error",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "packet=pts_time,duration_time",
-            "-of",
-            "csv=p=0",
-            str(video_path),
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    ).stdout.splitlines()
-    if not packets:
-        raise ValueError(f"video stream has no packets: {video_path}")
-    pts, packet_duration = map(float, packets[-1].split(","))
-    return round((pts + packet_duration) * 1_000)
 
 
 def prepare_dataset(video_dir: str | Path, output: str | Path) -> int:
@@ -80,7 +35,7 @@ def prepare_dataset(video_dir: str | Path, output: str | Path) -> int:
             {
                 "video_id": video_id,
                 "video_path": Path(os.path.relpath(video_path, output_path.parent)).as_posix(),
-                "duration_ms": _duration_ms(video_path),
+                "duration_ms": video_duration_ms(video_path),
             }
         )
 

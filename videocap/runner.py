@@ -16,7 +16,7 @@ from typing import Any
 from videocap.config import Config
 from videocap.dataset import manifest_sha256
 from videocap.io import atomic_write_json, atomic_write_jsonl
-from videocap.pipeline import VideoCap
+from videocap.pipeline import PipelineStageError, VideoCap
 from videocap.schema import validate_record
 from videocap.structured import VideoSample
 
@@ -49,6 +49,38 @@ def _git_state() -> tuple[str | None, bool]:
 def _run_id() -> str:
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     return f"videocap__{timestamp}__{uuid.uuid4().hex[:8]}"
+
+
+def _describe_failure(sample: VideoSample, exc: Exception) -> dict[str, Any]:
+    """Record the failing stage and the innermost error without losing provenance."""
+
+    stage: str | None = None
+    cause: BaseException = exc
+    while isinstance(cause, PipelineStageError):
+        stage = cause.stage
+        cause = cause.cause
+    return {
+        "video_id": sample.video_id,
+        "stage": stage or "unknown",
+        "error_type": type(cause).__name__,
+        "message": str(cause) or type(cause).__name__,
+    }
+
+
+def summarize_failures(failures: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Return failure counts grouped by stage and by error type."""
+
+    stages: dict[str, int] = {}
+    errors: dict[str, int] = {}
+    for failure in failures:
+        stage = str(failure.get("stage") or "unknown")
+        error = str(failure.get("error_type") or "Error")
+        stages[stage] = stages.get(stage, 0) + 1
+        errors[error] = errors.get(error, 0) + 1
+    return {
+        "by_stage": dict(sorted(stages.items())),
+        "by_error_type": dict(sorted(errors.items())),
+    }
 
 
 def _load_annotations(path: Path) -> list[Mapping[str, Any]]:
@@ -180,26 +212,27 @@ def run(
             completed[sample.video_id] = record
             failures.pop(sample.video_id, None)
         except Exception as exc:
-            failure = {
-                "video_id": sample.video_id,
-                "error_type": type(exc).__name__,
-                "message": str(exc),
-            }
+            failure = _describe_failure(sample, exc)
             failures[sample.video_id] = failure
             sample_dir.mkdir(parents=True, exist_ok=True)
             atomic_write_json(sample_dir / "failure.json", failure)
         write_results()
 
     write_results()
+    ordered_failures = [
+        failures[sample.video_id] for sample in samples if sample.video_id in failures
+    ]
+    failure_summary = summarize_failures(ordered_failures)
     summary = {
         "run_id": resolved_id,
         "videos": len(samples),
         "succeeded": len(completed),
         "failed": len(failures),
         "duration_sec": round(time.perf_counter() - started, 3),
+        "failures": failure_summary,
     }
     atomic_write_json(run_dir / "summary.json", summary)
     return RunResult(run_dir, summary)
 
 
-__all__ = ["RunResult", "run"]
+__all__ = ["RunResult", "run", "summarize_failures"]
