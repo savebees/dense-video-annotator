@@ -12,7 +12,8 @@
     "frame_height": 460,
     "timeout_sec": 300,
     "max_retries": 2,
-    "max_parse_retries": 2
+    "max_parse_retries": 2,
+    "max_tokens": 1500
   },
   "llm": {
     "base_url": "https://vyceai.com/v1",
@@ -20,6 +21,7 @@
     "model": "gpt-5.6-luna",
     "timeout_sec": 300,
     "max_retries": 2,
-    "max_parse_retries": 2
+    "max_parse_retries": 2,
+    "max_tokens": 2500
   }
 }

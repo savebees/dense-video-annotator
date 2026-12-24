@@ -180,6 +180,8 @@ def test_parse_generated_qa_rejects_evidence_outside_the_referenced_events():
 
 
 class _StubChat:
+    max_tokens = None
+
     def __init__(self, text):
         self.text = text
         self.messages = None
@@ -253,3 +255,16 @@ def test_validate_qa_provenance_rejects_out_of_range_evidence():
 
     with pytest.raises(ValueError, match="outside"):
         validate_qa_provenance(document, record)
+
+
+def test_qa_cli_little_flags(tmp_path):
+    source = tmp_path / "annotations.jsonl"
+    source.write_text(json.dumps(_two_event_record()) + "\n", encoding="utf-8")
+    output = tmp_path / "qa.jsonl"
+
+    assert main(["qa", str(source), "--output", str(output), "--no-choices"]) == 0
+    document = json.loads(output.read_text(encoding="utf-8").splitlines()[0])
+    assert not any(e["task"] == "temporal_grounding_choice" for e in document["examples"])
+
+    with pytest.raises(ValueError, match="generated-questions"):
+        main(["qa", str(source), "--output", str(output), "--generated-questions", "0"])

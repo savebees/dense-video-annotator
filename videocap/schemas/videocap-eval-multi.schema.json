@@ -1,0 +1,70 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://savebees.github.io/VideoCap/schemas/videocap-eval-v0.2.json",
+  "title": "VideoCap Multi-Reference Evaluation Report",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "split",
+    "thresholds",
+    "videos",
+    "references",
+    "comparison",
+    "per_video"
+  ],
+  "properties": {
+    "schema_version": {"const": "videocap-eval/v0.2"},
+    "split": {"type": "string", "minLength": 1},
+    "thresholds": {"type": "object", "additionalProperties": {"type": "number"}},
+    "videos": {"type": "integer", "minimum": 1},
+    "references": {
+      "type": "array",
+      "minItems": 2,
+      "items": {
+        "type": "object",
+        "required": ["name", "videos", "accepted", "aggregate", "records"],
+        "properties": {
+          "name": {"type": "string", "minLength": 1},
+          "videos": {"type": "integer", "minimum": 1},
+          "accepted": {"type": "integer", "minimum": 0},
+          "aggregate": {"type": "object", "additionalProperties": {"type": "number"}},
+          "records": {
+            "type": "array",
+            "minItems": 1,
+            "items": {"type": "object", "required": ["video_id", "metrics", "accepted"]}
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "comparison": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["direction", "values", "best_value", "best_references", "winner"],
+        "properties": {
+          "direction": {"enum": ["higher_is_better", "lower_is_better"]},
+          "values": {"type": "object", "additionalProperties": {"type": "number"}},
+          "best_value": {"type": "number"},
+          "best_references": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+          "winner": {"type": ["string", "null"]}
+        },
+        "additionalProperties": false
+      }
+    },
+    "per_video": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["video_id", "references"],
+        "properties": {
+          "video_id": {"type": "string", "minLength": 1},
+          "references": {"type": "object"}
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false
+}

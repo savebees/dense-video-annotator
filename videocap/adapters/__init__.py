@@ -27,6 +27,7 @@ class ChatClient:
         self.model = config.model
         self.extra_body = dict(config.extra_body)
         self.max_parse_retries = config.max_parse_retries
+        self.max_tokens = config.max_tokens
         self.client = OpenAI(
             api_key=api_key,
             base_url=config.base_url,
@@ -38,15 +39,21 @@ class ChatClient:
         self,
         messages: Sequence[Mapping[str, Any]],
         *,
-        max_tokens: int,
+        max_tokens: int | None = None,
     ) -> str:
-        response = self.client.chat.completions.create(
-            model=self.model,
-            messages=list(messages),  # type: ignore[arg-type]
-            max_tokens=max_tokens,
-            temperature=0,
-            extra_body=self.extra_body or None,
-        )
+        """Send a chat completion, using ``max_tokens`` over the configured default."""
+
+        effective_max_tokens = self.max_tokens if max_tokens is None else max_tokens
+        request: dict[str, Any] = {
+            "model": self.model,
+            "messages": list(messages),
+            "temperature": 0,
+        }
+        if effective_max_tokens is not None:
+            request["max_tokens"] = effective_max_tokens
+        if self.extra_body:
+            request["extra_body"] = self.extra_body
+        response = self.client.chat.completions.create(**request)
         content = response.choices[0].message.content
         if not content:
             raise ValueError("model returned an empty response")
@@ -56,7 +63,7 @@ class ChatClient:
         self,
         messages: Sequence[Mapping[str, Any]],
         *,
-        max_tokens: int,
+        max_tokens: int | None = None,
         parse: Callable[[str], T],
     ) -> T:
         """Complete a chat and feed validation errors back to the model on retry."""

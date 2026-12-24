@@ -264,7 +264,7 @@ def generate_qa(
     prompt = build_qa_generation_prompt(record, count=count)
     parsed = llm.chat.complete_parsed(
         [{"role": "user", "content": prompt}],
-        max_tokens=2500,
+        max_tokens=llm.chat.max_tokens,
         parse=lambda text: parse_generated_qa(text, record),
     )
     examples: list[dict[str, Any]] = []

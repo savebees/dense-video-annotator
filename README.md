@@ -160,6 +160,12 @@ failing the rest of the video.
 `max_parse_retries` (default `2`, set per model) controls how many times a response that fails
 format validation is sent back to the model together with the validation error.
 
+`max_tokens` (optional, per model) sets the completion length for every VLM or LLM request:
+window captions, boundary review, event captions, event proposals, global captions, and QA
+generation. When omitted or `null`, the request does not send `max_tokens` and the provider uses
+its own default. Set it higher for reasoning models that spend tokens on hidden reasoning, or
+lower to cut cost. An explicit per-call `max_tokens` still overrides the configured value.
+
 For Claude Code, Codex, or another coding agent, paste:
 
 > Configure VideoCap in this repository using my OpenAI-compatible VLM and LLM providers and models, keep all API keys in environment variables, generate `videos.jsonl` from my video directory, and run a one-video smoke test.
@@ -190,6 +196,20 @@ uv run videocap eval annotations.jsonl references.jsonl \
   --output report.json --split test
 ```
 
+To compare candidate annotations against several reviewed reference sets (for example two
+annotator experts or two reference standards), pass each reference as `NAME=PATH`:
+
+```bash
+uv run videocap eval annotations.jsonl \
+  expert_a=references_a.jsonl expert_b=references_b.jsonl \
+  --output comparison.json --split test
+```
+
+The multi-reference report (`videocap-eval/v0.2`) records macro metrics and per-video scores
+for every reference, plus a per-metric comparison that states whether higher or lower is
+better and names the winning reference (ties have `winner: null`). All references must cover
+the same `video_id` set as the candidates.
+
 Build grounded QA examples from annotations:
 
 ```bash
@@ -210,7 +230,7 @@ Every QA example is validated against the source events (known event IDs and in-
 
 ## TODO
 
-- [ ] Complete video-eval with configurable reference-based metrics and reproducible dataset-level quality reports.
+- [x] Complete video-eval with configurable reference-based metrics and reproducible dataset-level quality reports.
 - [ ] Complete video-qa with grounded question-answer generation.
 
 ## 🩷 Acknowledgement

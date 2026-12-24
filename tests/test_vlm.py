@@ -165,6 +165,7 @@ def test_vlm_boundary_review_returns_none_when_event_is_inconsistent():
     vlm = VLM.__new__(VLM)
     vlm.chat = InconsistentChat()
     vlm.frame_height = 460
+    vlm.max_tokens = None
     vlm._frames = {}
     vlm._image = lambda sample, timestamp: "data:image/jpeg;base64,AA=="
     window = ProcessingWindow("W0001", 0, 24_000, (0, 23_999))

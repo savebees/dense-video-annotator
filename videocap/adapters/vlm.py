@@ -124,6 +124,7 @@ class VLM:
     def __init__(self, config: VLMConfig) -> None:
         self.chat = ChatClient(config)
         self.frame_height = config.frame_height
+        self.max_tokens = config.max_tokens
         self._frames: dict[tuple[str, int], str] = {}
 
     def _image(self, sample: VideoSample, timestamp_ms: int) -> str:
@@ -180,11 +181,11 @@ class VLM:
         timestamps: Sequence[int],
         roles: Mapping[int, str] | None = None,
         *,
-        max_tokens: int = 1500,
+        max_tokens: int | None = None,
     ) -> str:
         return self.chat.complete(
             self._messages(sample, prompt, timestamps, roles),
-            max_tokens=max_tokens,
+            max_tokens=max_tokens if max_tokens is not None else self.max_tokens,
         )
 
     def _complete_parsed(
@@ -195,11 +196,11 @@ class VLM:
         parse: Callable[[str], T],
         roles: Mapping[int, str] | None = None,
         *,
-        max_tokens: int = 1500,
+        max_tokens: int | None = None,
     ) -> T:
         return self.chat.complete_parsed(
             self._messages(sample, prompt, timestamps, roles),
-            max_tokens=max_tokens,
+            max_tokens=max_tokens if max_tokens is not None else self.max_tokens,
             parse=parse,
         )
 
@@ -298,7 +299,9 @@ class VLM:
         duration_ms = event.end_ms - event.start_ms
         count = min(24, max(8, math.ceil(duration_ms / 1_000)))
         timestamps = uniform_timestamps(event.start_ms, event.end_ms, count)
-        caption = self._complete(sample, EVENT_CAPTION_PROMPT, timestamps, max_tokens=1200)
+        caption = self._complete(
+            sample, EVENT_CAPTION_PROMPT, timestamps, max_tokens=self.max_tokens
+        )
         return EventCaption(event, caption, timestamps)
 
 

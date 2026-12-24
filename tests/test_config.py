@@ -66,3 +66,33 @@ def test_config_keeps_parse_retry_budget_per_model():
     assert config.vlm.max_parse_retries == 1
     assert config.llm.max_parse_retries == 2
     assert config.to_dict()["vlm"]["max_parse_retries"] == 1
+
+
+def test_config_accepts_optional_max_tokens_per_model():
+    base = {
+        "base_url": "https://m.example/v1",
+        "api_key_env": "M_KEY",
+        "model": "m",
+    }
+    config = Config.from_dict({"vlm": dict(base, max_tokens=8000), "llm": dict(base)})
+
+    assert config.vlm.max_tokens == 8000
+    assert config.llm.max_tokens is None
+    assert config.to_dict()["vlm"]["max_tokens"] == 8000
+    assert config.to_dict()["llm"]["max_tokens"] is None
+
+
+@pytest.mark.parametrize("bad", [0, -1, True])
+def test_config_rejects_invalid_max_tokens(bad):
+    with pytest.raises(ValueError):
+        Config.from_dict(
+            {
+                "vlm": {
+                    "base_url": "https://m.example/v1",
+                    "api_key_env": "M_KEY",
+                    "model": "m",
+                    "max_tokens": bad,
+                },
+                "llm": {"base_url": "https://m.example/v1", "api_key_env": "M_KEY", "model": "m"},
+            }
+        )

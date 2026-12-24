@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import math
 import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from videocap.schema import validate_record
@@ -27,6 +30,8 @@ _CJK_RANGES = (
     "\uac00-\ud7af"  # Hangul syllables
 )
 _TOKEN_PATTERN = re.compile(rf"[{_CJK_RANGES}]|[^\W{_CJK_RANGES}]+", re.UNICODE)
+_TIE_TOLERANCE = 1e-9
+_LOWER_IS_BETTER = frozenset({"temporal_coverage_delta", "hallucination"})
 
 
 def _tokens(text: str) -> Counter[str]:
@@ -153,9 +158,7 @@ def evaluate_record(
         "hallucination": 1.0 - _precision(_tokens(candidate_all_text), _tokens(reference_all_text)),
     }
     accepted = all(
-        metrics[name] <= threshold
-        if name in {"temporal_coverage_delta", "hallucination"}
-        else metrics[name] >= threshold
+        metrics[name] <= threshold if name in _LOWER_IS_BETTER else metrics[name] >= threshold
         for name, threshold in thresholds.items()
     )
     return {
@@ -204,4 +207,132 @@ def evaluate_dataset(
     }
 
 
-__all__ = ["DEFAULT_THRESHOLDS", "evaluate_dataset", "evaluate_record"]
+@dataclass(frozen=True)
+class ReferenceSet:
+    """A named, reference-annotations document for one candidate run."""
+
+    name: str
+    records: tuple[Mapping[str, Any], ...]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise ValueError("reference name must be non-empty")
+        if Path(self.name).name != self.name or self.name in {".", ".."}:
+            raise ValueError("reference name must be a plain name")
+        if not self.records:
+            raise ValueError(f"reference {self.name!r} contains no records")
+
+
+def _comparison_direction(metric: str) -> str:
+    return "lower_is_better" if metric in _LOWER_IS_BETTER else "higher_is_better"
+
+
+def evaluate_references(
+    candidates: Sequence[Mapping[str, Any]],
+    references: Sequence[ReferenceSet],
+    *,
+    split: str = "unspecified",
+    thresholds: Mapping[str, float] = DEFAULT_THRESHOLDS,
+) -> dict[str, Any]:
+    """Evaluate one candidate set against several named references and compare them.
+
+    Every reference must contain the same video_id set as the candidates. The report
+    keeps per-reference aggregate metrics, a per-video comparison matrix, and the best
+    reference per metric (``winner`` is ``None`` on ties).
+    """
+
+    if not references:
+        raise ValueError("at least one reference set is required")
+    names = [reference.name for reference in references]
+    if len(set(names)) != len(names):
+        raise ValueError("reference names must be unique")
+    candidate_ids = [record["video_id"] for record in candidates]
+    if len(set(candidate_ids)) != len(candidate_ids):
+        raise ValueError("video_id values must be unique")
+    for reference in references:
+        reference_ids = {record["video_id"] for record in reference.records}
+        if reference_ids != set(candidate_ids):
+            raise ValueError(f"reference {reference.name!r} video_id set must match the candidates")
+
+    expected_ids = sorted(candidate_ids)
+    entries: list[dict[str, Any]] = []
+    metric_names: tuple[str, ...] | None = None
+    for reference in references:
+        report = evaluate_dataset(
+            candidates,
+            reference.records,
+            split=split,
+            thresholds=thresholds,
+        )
+        report_ids = tuple(row["video_id"] for row in report["records"])
+        if report_ids != tuple(expected_ids):
+            raise AssertionError("evaluated record order is inconsistent")
+        if metric_names is None:
+            metric_names = tuple(report["aggregate"])
+        elif tuple(report["aggregate"]) != metric_names:
+            raise AssertionError("evaluation metrics differ between references")
+        accepted_rate = report["accepted"] / report["videos"]
+        entries.append(
+            {
+                "name": reference.name,
+                "videos": report["videos"],
+                "accepted": report["accepted"],
+                "aggregate": {**report["aggregate"], "accepted_rate": accepted_rate},
+                "records": report["records"],
+            }
+        )
+
+    comparison: dict[str, dict[str, Any]] = {}
+    assert metric_names is not None
+    for metric in (*metric_names, "accepted_rate"):
+        values = {entry["name"]: entry["aggregate"][metric] for entry in entries}
+        direction = _comparison_direction(metric)
+        best_value = (
+            min(values.values()) if direction == "lower_is_better" else max(values.values())
+        )
+        best_references = [
+            name
+            for name, value in values.items()
+            if math.isclose(value, best_value, rel_tol=0.0, abs_tol=_TIE_TOLERANCE)
+        ]
+        comparison[metric] = {
+            "direction": direction,
+            "values": values,
+            "best_value": best_value,
+            "best_references": best_references,
+            "winner": best_references[0] if len(best_references) == 1 else None,
+        }
+
+    per_video = [
+        {
+            "video_id": video_id,
+            "references": {
+                entry["name"]: {
+                    "accepted": entry["records"][index]["accepted"],
+                    "metrics": entry["records"][index]["metrics"],
+                    "caption_f1_by_dimension": entry["records"][index]["caption_f1_by_dimension"],
+                }
+                for entry in entries
+            },
+        }
+        for index, video_id in enumerate(expected_ids)
+    ]
+
+    return {
+        "schema_version": "videocap-eval/v0.2",
+        "split": split,
+        "thresholds": dict(thresholds),
+        "videos": len(candidate_ids),
+        "references": entries,
+        "comparison": comparison,
+        "per_video": per_video,
+    }
+
+
+__all__ = [
+    "DEFAULT_THRESHOLDS",
+    "ReferenceSet",
+    "evaluate_dataset",
+    "evaluate_record",
+    "evaluate_references",
+]

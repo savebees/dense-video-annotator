@@ -159,6 +159,11 @@ uv run videocap run videos.jsonl \
 `max_parse_retries`（默认 `2`，按模型配置）控制格式校验失败时，将错误信息回传给模型并重试的
 次数。
 
+`max_tokens`（可选，按模型配置）为该模型的每次 VLM/LLM 请求设置输出上限，覆盖窗口
+caption、边界审查、事件 caption、事件提案、全局 caption 和 QA 生成；未设置或为 `null`
+时请求不发送 `max_tokens`，由服务端使用自身默认值。推理类模型会消耗部分 token，可适当
+调高，也可调低以控制成本；单次调用若显式传入 `max_tokens`，仍以该值为准。
+
 使用 Claude Code、Codex 或其他 coding agent 时，可直接粘贴：
 
 > 请在此仓库中使用我的 OpenAI-compatible VLM 和 LLM provider 与模型配置 VideoCap，将所有 API key 保存在环境变量中，根据我的视频目录生成 `videos.jsonl`，并完成单视频 smoke test。
@@ -189,6 +194,18 @@ uv run videocap eval annotations.jsonl references.jsonl \
   --output report.json --split test
 ```
 
+需要同时对比多份参考标注（例如两位标注员或两套参考标准）时，用 `NAME=PATH` 依次传入：
+
+```bash
+uv run videocap eval annotations.jsonl \
+  expert_a=references_a.jsonl expert_b=references_b.jsonl \
+  --output comparison.json --split test
+```
+
+多参考报告（`videocap-eval/v0.2`）会保存每份参考的宏平均指标和逐视频分数，并给出每项指标
+的高低方向与胜出参考（并列时 `winner` 为 `null`）。所有参考必须与候选标注覆盖相同的
+`video_id` 集合。
+
 从标注生成有依据的 QA：
 
 ```bash
@@ -208,7 +225,7 @@ uv run videocap qa annotations.jsonl --output qa.jsonl \
 
 ## TODO
 
-- [ ] 完成 video-eval，支持可配置的参考标注评估指标和可复现的数据集级质量报告。
+- [x] 完成 video-eval，支持可配置的参考标注评估指标和可复现的数据集级质量报告。
 - [ ] 完成 video-qa，支持保留事件与证据帧来源的 grounded QA 数据生成。
 
 ## 🩷 致谢

@@ -11,7 +11,7 @@ from videocap.adapters.llm import LLM
 from videocap.adapters.vlm import VLM
 from videocap.config import Config
 from videocap.dataset import load_manifest
-from videocap.eval import evaluate_dataset
+from videocap.eval import ReferenceSet, evaluate_dataset, evaluate_references
 from videocap.io import atomic_write_json, atomic_write_jsonl
 from videocap.pipeline import VideoCap
 from videocap.qa import build_qa_record, generate_qa, validate_qa_provenance
@@ -34,6 +34,22 @@ def _read_jsonl(path: str) -> list[dict[str, Any]]:
     return records
 
 
+def _reference_sets(specs: list[str]) -> list[ReferenceSet]:
+    """Parse ``REFERENCE`` or ``NAME=REFERENCE`` into named reference sets."""
+
+    sets: list[ReferenceSet] = []
+    for spec in specs:
+        if "=" in spec:
+            if not Path(spec).exists():
+                name, path = spec.split("=", 1)
+            else:
+                name, path = Path(spec).stem, spec
+        else:
+            name, path = Path(spec).stem, spec
+        sets.append(ReferenceSet(name=name, records=tuple(_read_jsonl(path))))
+    return sets
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="videocap")
     subcommands = parser.add_subparsers(dest="command", required=True)
@@ -49,7 +65,12 @@ def _parser() -> argparse.ArgumentParser:
     )
     evaluate = subcommands.add_parser("eval", help="Evaluate annotations against references")
     evaluate.add_argument("candidates")
-    evaluate.add_argument("references")
+    evaluate.add_argument(
+        "references",
+        nargs="+",
+        metavar="REFERENCE",
+        help="One reference JSONL, or NAME=REFERENCE (repeatable for several references)",
+    )
     evaluate.add_argument("--output", required=True)
     evaluate.add_argument("--split", default="unspecified")
     qa = subcommands.add_parser("qa", help="Derive grounded QA examples from annotations")
@@ -93,11 +114,16 @@ def main(argv: list[str] | None = None) -> int:
         print(result.run_dir)
         return 0
     if args.command == "eval":
-        report = evaluate_dataset(
-            _read_jsonl(args.candidates),
-            _read_jsonl(args.references),
-            split=args.split,
-        )
+        candidates = _read_jsonl(args.candidates)
+        reference_sets = _reference_sets(args.references)
+        if len(reference_sets) == 1:
+            report = evaluate_dataset(
+                candidates,
+                reference_sets[0].records,
+                split=args.split,
+            )
+        else:
+            report = evaluate_references(candidates, reference_sets, split=args.split)
         atomic_write_json(Path(args.output).expanduser(), report)
         print(args.output)
         return 0

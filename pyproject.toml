@@ -11,6 +11,8 @@ requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
 dependencies = [
+  # openai -> httpx uses certifi's CA bundle; 2026.10.19+ drops the compromised emSign G3 root
+  "certifi>=2026.10.19",
   "jsonschema>=4.0.0",
   "openai>=1.0,<3",
 ]

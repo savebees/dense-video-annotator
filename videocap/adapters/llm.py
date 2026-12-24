@@ -87,7 +87,7 @@ class LLM:
         prompt = build_event_proposal_prompt(windows=windows, captions=captions)
         return self.chat.complete_parsed(
             [{"role": "user", "content": prompt}],
-            max_tokens=1800,
+            max_tokens=self.chat.max_tokens,
             parse=lambda text: parse_event_proposals(text, windows),
         )
 
@@ -104,7 +104,7 @@ class LLM:
         )
         return self.chat.complete_parsed(
             [{"role": "user", "content": prompt}],
-            max_tokens=2500,
+            max_tokens=self.chat.max_tokens,
             parse=parse_dimensions,
         )
 
