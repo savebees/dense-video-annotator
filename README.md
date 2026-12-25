@@ -197,6 +197,17 @@ The generated UTF-8 JSONL contains one video per line:
 
 Relative paths are resolved from the manifest directory. Each `video_id` must be unique, each file must exist, and `duration_ms` is expressed in milliseconds.
 
+To keep splits reproducible, put videos under first-level directories such as `train/`, `dev/` and
+`test/` and pass `--split-by-dir` with an output directory:
+
+```bash
+uv run python scripts/prepare_dataset.py /path/to/videos --output manifests --split-by-dir
+```
+
+The script writes one manifest per split (`manifests/train.jsonl`, `manifests/test.jsonl`, ...) and
+records `"metadata": {"split": "<directory name>"}` on every video. Videos directly in the root or
+under a split directory whose name is not a plain name are rejected.
+
 ## 🧪 Quality evaluation and QA
 
 Compare candidate annotations with reviewed references:
@@ -223,7 +234,9 @@ the same `video_id` set as the candidates.
 For quick review or reports, pass `--format csv` or `--format markdown` to write a table instead
 of JSON. Both single-reference and multi-reference runs are supported: CSV rows are tagged with
 `kind` (`video`, `aggregate`, or `reference`), and the Markdown output lists the best reference
-per metric for multi-reference runs. JSON remains the lossless format with full provenance.
+per metric for multi-reference runs. The macro aggregates and Markdown comparison also break out
+the five caption dimensions (`caption_f1_short` through `caption_f1_detailed`). JSON remains the
+lossless format with full provenance.
 
 Build grounded QA examples from annotations:
 
@@ -241,21 +254,40 @@ uv run videocap qa annotations.jsonl --output qa.jsonl \
   --config configs/videocap.json --generated-questions 4
 ```
 
-Generated questions are retried when they duplicate the temporal template questions, repeat
-another question in the same response, or when the answer's token F1 against its cited event
-captions is below `QA_ANSWER_F1_MIN` (0.5). This catches answers that drift from the cited
-evidence, but it is a lexical check, not semantic verification. Pass `--report qa-report.json`
-to write per-example `answer_grounding_f1` scores and `duplicate_questions` for review.
+Generated items that duplicate the temporal template questions, repeat a previous question, or
+have a token F1 against their cited event captions below `QA_ANSWER_F1_MIN` (0.5) are dropped
+without discarding the rest of a usable batch; one refinement request asks for the missing count,
+up to `max_parse_retries` rounds. A response with no usable items or broken JSON is sent back to
+the LLM with corrective feedback. Dropped items are recorded under `rejected` on the QA record
+when any were dropped. This catches answers that drift from cited evidence, but it is a lexical
+check. Pass `--report qa-report.json` to write per-example `answer_grounding_f1` scores and
+`duplicate_questions` for review.
+
+`qa` saves progress per video in a run directory under `--output-root` (default `qa_runs`), with
+`--run-id` and `--resume` for retrying failed or interrupted videos after checking the input and
+settings unchanged:
+
+```bash
+uv run videocap qa annotations.jsonl --output qa.jsonl --output-root qa_runs --run-id train-qa
+uv run videocap qa annotations.jsonl --output qa.jsonl --output-root qa_runs --run-id train-qa --resume
+```
+
+Use `--max-batch-failures N` to stop after N consecutive failed videos while keeping finished
+results. Failures are written to `failures.jsonl` in the run directory and printed as a summary.
+
+To review every exported answer against its cited event captions with an LLM, pass
+`--review-config` with a separate model config and `--report`. Verdicts (`supported`,
+`unsupported`, `uncertain`) and reasons are stored under `reviews` per video in the report only;
+QA records are not modified. Reviews are checkpointed per video and reused on `--resume`.
 
 Every QA example is validated against the source events (known event IDs and in-range evidence frames) before it is written.
 
 ## TODO
 
 - [x] Complete video-eval with configurable reference-based metrics and reproducible dataset-level quality reports.
-- [x] Grounded QA generation: deterministic template questions and multiple-choice grounding,
-  plus LLM-generated short answers validated for provenance, lexical grounding, and duplicates.
-- [ ] Semantic evaluation of QA answers (the current grounding check is lexical F1 only) and a
-  recorded VLM QA smoke test.
+- [x] Grounded QA generation with multiple-choice grounding, per-item filtering and resume.
+- [x] Optional LLM answer review (`supported` / `unsupported` / `uncertain`) in the QA report.
+- [ ] Recorded VLM QA smoke test (the review path is deterministic in tests only).
 
 ## 🩷 Acknowledgement
 

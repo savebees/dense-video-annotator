@@ -239,7 +239,12 @@ def test_qa_cli_adds_choice_examples(tmp_path, capsys):
     source.write_text(json.dumps(_two_event_record()) + "\n", encoding="utf-8")
     output = tmp_path / "qa.jsonl"
 
-    assert main(["qa", str(source), "--output", str(output)]) == 0
+    assert (
+        main(
+            ["qa", str(source), "--output", str(output), "--output-root", str(tmp_path / "qa_runs")]
+        )
+        == 0
+    )
 
     document = json.loads(output.read_text(encoding="utf-8").splitlines()[0])
     assert (
@@ -263,7 +268,22 @@ def test_qa_cli_little_flags(tmp_path):
     source.write_text(json.dumps(_two_event_record()) + "\n", encoding="utf-8")
     output = tmp_path / "qa.jsonl"
 
-    assert main(["qa", str(source), "--output", str(output), "--no-choices"]) == 0
+    assert (
+        main(
+            [
+                "qa",
+                str(source),
+                "--output",
+                str(output),
+                "--no-choices",
+                "--output-root",
+                str(tmp_path / "qa_runs"),
+                "--run-id",
+                "no-choices",
+            ]
+        )
+        == 0
+    )
     document = json.loads(output.read_text(encoding="utf-8").splitlines()[0])
     assert not any(e["task"] == "temporal_grounding_choice" for e in document["examples"])
 
@@ -358,7 +378,23 @@ def test_qa_cli_writes_the_optional_quality_report(tmp_path):
     output = tmp_path / "qa.jsonl"
     report_path = tmp_path / "qa-report.json"
 
-    assert main(["qa", str(source), "--output", str(output), "--report", str(report_path)]) == 0
+    assert (
+        main(
+            [
+                "qa",
+                str(source),
+                "--output",
+                str(output),
+                "--report",
+                str(report_path),
+                "--output-root",
+                str(tmp_path / "qa_runs"),
+                "--run-id",
+                "with-report",
+            ]
+        )
+        == 0
+    )
 
     report = json.loads(report_path.read_text(encoding="utf-8"))
     assert report["schema_version"] == "videocap-qa-report/v0.1"

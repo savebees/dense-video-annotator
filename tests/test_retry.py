@@ -60,3 +60,19 @@ def test_parse_retry_can_be_disabled():
         )
 
     assert len(seen) == 1
+
+
+def test_content_quality_errors_are_not_retried_by_the_adapter():
+    client, seen = _client(["first reply", "second reply"])
+
+    def parse(text):
+        raise ValueError("answer is weakly grounded")
+
+    with pytest.raises(ValueError, match="weakly grounded"):
+        client.complete_parsed(
+            [{"role": "user", "content": "describe"}],
+            max_tokens=100,
+            parse=parse,
+        )
+
+    assert len(seen) == 1

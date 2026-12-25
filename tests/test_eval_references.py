@@ -91,9 +91,10 @@ def test_evaluate_references_matches_evaluate_dataset_per_reference_aggregates()
     report = evaluate_references(candidates, [strict, lenient])
     for reference, entry in zip((strict, lenient), report["references"], strict=True):
         single = evaluate_dataset(candidates, reference.records)
-        assert single["aggregate"] == {
+        expected_aggregate = {
             key: value for key, value in entry["aggregate"].items() if key != "accepted_rate"
         }
+        assert single["aggregate"] == expected_aggregate
         assert entry["accepted"] == single["accepted"]
         assert [row["video_id"] for row in entry["records"]] == ["a", "b"]
 

@@ -12,6 +12,17 @@ from videocap.config import ModelConfig
 
 T = TypeVar("T")
 
+
+class ResponseParseError(ValueError):
+    """A model reply could not be turned into the requested shape.
+
+    This is structural: the reply is missing fields, is not valid JSON, or names
+    something outside the supplied input. Callers may raise a plain ``ValueError``
+    from a parser for content-quality issues, which are reported to the callers
+    without asking the model again.
+    """
+
+
 _PARSE_RETRY_MESSAGE = (
     "Your previous response could not be parsed: {error}\n"
     "Return a corrected response that follows the requested format exactly, "
@@ -66,16 +77,21 @@ class ChatClient:
         max_tokens: int | None = None,
         parse: Callable[[str], T],
     ) -> T:
-        """Complete a chat and feed validation errors back to the model on retry."""
+        """Complete a chat and feed structural errors back to the model on retry.
+
+        Only :class:`ResponseParseError` triggers a retry with corrective feedback.
+        Other exceptions from ``parse`` (for example content-quality rejections) are
+        raised immediately so callers can decide what to keep.
+        """
 
         conversation = list(messages)
         for attempt in range(self.max_parse_retries + 1):
             text = self.complete(conversation, max_tokens=max_tokens)
             try:
                 return parse(text)
-            except ValueError as exc:
+            except ResponseParseError as exc:
                 if attempt == self.max_parse_retries:
-                    raise ValueError(
+                    raise ResponseParseError(
                         f"invalid model response after {attempt + 1} attempts: {exc}"
                     ) from exc
                 conversation.extend(
@@ -90,4 +106,4 @@ class ChatClient:
         raise AssertionError("unreachable")
 
 
-__all__ = ["ChatClient"]
+__all__ = ["ChatClient", "ResponseParseError"]

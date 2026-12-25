@@ -14,12 +14,11 @@ from videocap.adapters.vlm import VLM
 from videocap.config import Config
 from videocap.dataset import load_manifest
 from videocap.eval import ReferenceSet, evaluate_dataset, evaluate_references
-from videocap.io import atomic_write_json, atomic_write_jsonl, atomic_write_text
+from videocap.io import atomic_write_json, atomic_write_text
 from videocap.pipeline import VideoCap
-from videocap.qa import build_qa_record, generate_qa, qa_quality_report, validate_qa_provenance
+from videocap.qa_runner import run_qa
 from videocap.report import render_report
 from videocap.runner import run
-from videocap.schema import validate_qa_record
 
 
 def _read_jsonl(path: str) -> list[dict[str, Any]]:
@@ -62,6 +61,22 @@ def _format_run_report(result: Any) -> str:
         details_path = Path(result.run_dir) / "failures.jsonl"
         lines.append(f"details: {details_path} (rerun with --resume to retry failed videos)")
     return "\n".join(lines)
+
+
+def _format_qa_report(result: Any) -> str:
+    summary = result.summary
+    line = (
+        f"qa run {summary['run_id']}: {summary['succeeded']}/{summary['videos']} videos succeeded, "
+        f"{summary['failed']} failed"
+    )
+    if summary.get("stopped_early"):
+        line += " (stopped early)"
+    if summary["failed"]:
+        line += (
+            f"; see {Path(result.run_dir) / 'failures.jsonl'} "
+            f"(rerun with --run-id {summary['run_id']} --resume to retry)"
+        )
+    return line
 
 
 def _reference_sets(specs: list[str]) -> list[ReferenceSet]:
@@ -133,6 +148,23 @@ def _parser() -> argparse.ArgumentParser:
         "--report",
         help="Optional path for per-example answer-grounding scores and duplicate detection",
     )
+    qa.add_argument("--output-root", default="qa_runs", help="Directory for QA run checkpoints")
+    qa.add_argument("--run-id", help="Run id used to resume a QA run with --resume")
+    qa.add_argument(
+        "--resume",
+        action="store_true",
+        help="Resume an existing QA --run-id, skipping videos whose QA was already saved",
+    )
+    qa.add_argument(
+        "--review-config",
+        help="Optional LLM config used to review every QA answer against its cited events",
+    )
+    qa.add_argument(
+        "--max-batch-failures",
+        type=int,
+        metavar="N",
+        help="Stop the batch after N consecutive failed videos (saved results are kept)",
+    )
     return parser
 
 
@@ -173,47 +205,29 @@ def main(argv: list[str] | None = None) -> int:
         print(args.output)
         return 0
     if args.command == "qa":
-        records = _read_jsonl(args.annotations)
         if args.generated_questions < 1:
             raise ValueError("--generated-questions must be positive")
+        records = _read_jsonl(args.annotations)
         llm = LLM(Config.load(args.config).llm) if args.config else None
-        output_records: list[dict[str, Any]] = []
-        for record in records:
-            document = build_qa_record(
-                record,
-                split=args.split,
-                include_choices=not args.no_choices,
-            )
-            if llm is not None:
-                document["examples"].extend(
-                    generate_qa(
-                        record,
-                        llm,
-                        split=args.split,
-                        count=args.generated_questions,
-                    )["examples"]
-                )
-            validate_qa_provenance(document, record)
-            validate_qa_record(document)
-            output_records.append(document)
-        atomic_write_jsonl(
-            Path(args.output).expanduser(),
-            output_records,
+        review_llm = LLM(Config.load(args.review_config).llm) if args.review_config else None
+        if review_llm is not None and not args.report:
+            raise ValueError("--review-config requires --report to write review verdicts")
+        result = run_qa(
+            records,
+            output=args.output,
+            report=args.report,
+            split=args.split,
+            include_choices=not args.no_choices,
+            generate_llm=llm,
+            generated_questions=args.generated_questions,
+            output_root=args.output_root,
+            run_id=args.run_id,
+            resume=args.resume,
+            max_batch_failures=args.max_batch_failures,
+            review_llm=review_llm,
         )
-        if args.report:
-            quality = {
-                "schema_version": "videocap-qa-report/v0.1",
-                "videos": [
-                    {
-                        "video_id": document["video_id"],
-                        "split": document["split"],
-                        **qa_quality_report(document, record),
-                    }
-                    for record, document in zip(records, output_records, strict=True)
-                ],
-            }
-            atomic_write_json(Path(args.report).expanduser(), quality)
         print(args.output)
+        print(_format_qa_report(result), file=sys.stderr)
         return 0
     raise AssertionError(f"unknown command: {args.command}")
 

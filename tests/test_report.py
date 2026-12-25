@@ -156,3 +156,78 @@ def test_cli_eval_writes_csv_and_markdown_files(tmp_path):
     assert (
         json.loads(json_path.read_text(encoding="utf-8"))["schema_version"] == "videocap-eval/v0.1"
     )
+
+
+def _dimension_report():
+    from videocap.eval import ReferenceSet, evaluate_references
+
+    candidate = {
+        "schema_version": "videocap/v0.2",
+        "video_id": "a",
+        "duration_ms": 1_000,
+        "captions": {
+            "short": "A rabbit hops.",
+            "main_object": "A rabbit hops over grass.",
+            "background": "A green meadow.",
+            "camera": "A wide static shot.",
+            "detailed": "A rabbit hops over grass.",
+        },
+        "events": [
+            {
+                "event_id": "event_0000",
+                "start_ms": 0,
+                "end_ms": 1_000,
+                "evidence_frames_ms": [0, 999],
+                "caption": "A rabbit hops over grass.",
+            }
+        ],
+    }
+    strict = {
+        **candidate,
+        "captions": {
+            "short": "A rabbit jumps.",
+            "main_object": "A rabbit hops over grass.",
+            "background": "A wide meadow with trees.",
+            "camera": "A fast pan.",
+            "detailed": "A rabbit hops over grass.",
+        },
+    }
+    lenient = {
+        **candidate,
+        "captions": {name: "A rabbit hops over grass." for name in candidate["captions"]},
+    }
+    return evaluate_references(
+        [candidate],
+        [ReferenceSet("strict", (strict,)), ReferenceSet("lenient", (lenient,))],
+        split="test",
+    )
+
+
+def test_csv_includes_dimension_columns_for_single_and_multi_reference_reports():
+    single_fields, single_rows = render_eval_rows(_single_report())
+    for dimension in ("short", "main_object", "background", "camera", "detailed"):
+        assert f"caption_f1_{dimension}" in single_fields
+    assert single_rows[-1]["caption_f1_short"] == pytest.approx(single_rows[0]["caption_f1_short"])
+
+    fields, rows = render_eval_rows(_dimension_report())
+    for dimension in ("short", "main_object", "background", "camera", "detailed"):
+        assert f"caption_f1_{dimension}" in fields
+    reference_rows = [row for row in rows if row["kind"] == "reference"]
+    assert {name: reference_rows[0][name] for name in ("name", "caption_f1_short")}[
+        "name"
+    ] == "strict"
+    assert reference_rows[0]["caption_f1_camera"] != reference_rows[1]["caption_f1_camera"]
+    camera_cell = _dimension_report()["comparison"]["caption_f1_by_dimension.camera"]
+    assert camera_cell["best_value"] == max(camera_cell["values"].values())
+    assert rows[-1]["caption_f1_background"] is not None
+
+
+def test_markdown_lists_macro_dimension_scores_and_reference_comparison():
+    single = render_markdown(_dimension_report())
+    assert "Caption F1 by dimension (macro mean per reference):" in single
+    assert "| dimension | strict | lenient | best |" in single
+    assert "| short |" in single and "| detailed |" in single
+
+    one = render_markdown(_single_report())
+    assert "Caption F1 by dimension (macro mean):" in one
+    assert "- short:" in one and "- detailed:" in one

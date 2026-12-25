@@ -316,7 +316,11 @@ def test_evaluate_dataset_aligns_by_video_id_and_computes_macro_aggregate():
     )
     assert report["aggregate"]["event_boundary_iou"] == pytest.approx(1.0)
     assert report["aggregate"]["hallucination"] > 0.0
-    assert set(report["aggregate"]) == set(report["records"][0]["metrics"])
+    assert set(report["records"][0]["metrics"]) <= set(report["aggregate"])
+    for dimension in ("short", "main_object", "background", "camera", "detailed"):
+        assert report["aggregate"][f"caption_f1_by_dimension.{dimension}"] == pytest.approx(
+            sum(row["caption_f1_by_dimension"][dimension] for row in report["records"]) / 2
+        )
 
 
 def test_evaluate_dataset_rejects_duplicate_ids_and_misaligned_sets():

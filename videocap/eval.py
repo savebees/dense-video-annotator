@@ -196,6 +196,15 @@ def evaluate_dataset(
         name: sum(record["metrics"][name] for record in records) / len(records)
         for name in metric_names
     }
+    aggregate.update(
+        {
+            f"caption_f1_by_dimension.{dimension}": sum(
+                record["caption_f1_by_dimension"][dimension] for record in records
+            )
+            / len(records)
+            for dimension in DIMENSIONS
+        }
+    )
     return {
         "schema_version": "videocap-eval/v0.1",
         "split": split,
@@ -272,19 +281,26 @@ def evaluate_references(
         elif tuple(report["aggregate"]) != metric_names:
             raise AssertionError("evaluation metrics differ between references")
         accepted_rate = report["accepted"] / report["videos"]
+        aggregates = {**report["aggregate"], "accepted_rate": accepted_rate}
+        for dimension in DIMENSIONS:
+            aggregates[f"caption_f1_by_dimension.{dimension}"] = (
+                sum(record["caption_f1_by_dimension"][dimension] for record in report["records"])
+                / report["videos"]
+            )
         entries.append(
             {
                 "name": reference.name,
                 "videos": report["videos"],
                 "accepted": report["accepted"],
-                "aggregate": {**report["aggregate"], "accepted_rate": accepted_rate},
+                "aggregate": aggregates,
                 "records": report["records"],
             }
         )
 
     comparison: dict[str, dict[str, Any]] = {}
     assert metric_names is not None
-    for metric in (*metric_names, "accepted_rate"):
+    dimension_metrics = tuple(f"caption_f1_by_dimension.{dimension}" for dimension in DIMENSIONS)
+    for metric in (*metric_names, *dimension_metrics, "accepted_rate"):
         values = {entry["name"]: entry["aggregate"][metric] for entry in entries}
         direction = _comparison_direction(metric)
         best_value = (

@@ -189,15 +189,10 @@ def test_qa_generation_passes_the_configured_llm_budget():
 
     def complete_parsed(messages, *, max_tokens, parse):
         seen.append(max_tokens)
-        return [
-            {
-                "task": "event_understanding",
-                "question": "What happens?",
-                "answer": "Something.",
-                "event_ids": ["event_0000"],
-                "evidence_frames_ms": [500],
-            }
-        ]
+        return parse(
+            '[{"task": "event_understanding", "question": "What happens?", '
+            '"answer": "x", "event_ids": ["event_0000"], "evidence_frames_ms": [500]}]'
+        )
 
     llm.chat.complete_parsed = complete_parsed
     generated = generate_qa(_record(), llm)

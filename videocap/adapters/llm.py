@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 
-from videocap.adapters import ChatClient
+from videocap.adapters import ChatClient, ResponseParseError
 from videocap.config import ModelConfig
 from videocap.prompts import build_event_proposal_prompt, build_global_caption_prompt
 from videocap.structured import (
@@ -22,13 +22,13 @@ def parse_dimensions(text: str) -> dict[str, str]:
 
     headings = list(re.finditer(r"^\[([^\]]+)]\s*$", text, re.MULTILINE))
     if tuple(match.group(1) for match in headings) != DIMENSIONS:
-        raise ValueError(f"caption response must contain {DIMENSIONS} in order")
+        raise ResponseParseError(f"caption response must contain {DIMENSIONS} in order")
     captions: dict[str, str] = {}
     for index, (dimension, heading) in enumerate(zip(DIMENSIONS, headings, strict=True)):
         end = headings[index + 1].start() if index + 1 < len(headings) else len(text)
         caption = text[heading.end() : end].strip()
         if not caption:
-            raise ValueError(f"caption response has an empty {dimension} field")
+            raise ResponseParseError(f"caption response has an empty {dimension} field")
         captions[dimension] = caption
     return captions
 
@@ -39,16 +39,16 @@ def parse_event_proposals(
 ) -> tuple[EventProposal, ...]:
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if not lines or len(lines) % 4:
-        raise ValueError("event response must contain complete four-line blocks")
+        raise ResponseParseError("event response must contain complete four-line blocks")
 
     positions = {window.window_id: index for index, window in enumerate(windows)}
     proposals: list[EventProposal] = []
     for offset in range(0, len(lines), 4):
         marker, window_line, caption_line, closing = lines[offset : offset + 4]
         if marker != "EVENT" or closing != "END_EVENT":
-            raise ValueError("event response has invalid block markers")
+            raise ResponseParseError("event response has invalid block markers")
         if not window_line.startswith("WINDOWS: ") or not caption_line.startswith("CAPTION: "):
-            raise ValueError("event response must include WINDOWS and CAPTION")
+            raise ResponseParseError("event response must include WINDOWS and CAPTION")
 
         window_ids = tuple(
             item.strip() for item in window_line.removeprefix("WINDOWS: ").split(",")
@@ -56,11 +56,11 @@ def parse_event_proposals(
         try:
             selected_positions = [positions[window_id] for window_id in window_ids]
         except KeyError as exc:
-            raise ValueError(f"event references unknown window {exc.args[0]}") from exc
+            raise ResponseParseError(f"event references unknown window {exc.args[0]}") from exc
         if selected_positions != list(
             range(selected_positions[0], selected_positions[0] + len(selected_positions))
         ):
-            raise ValueError("event windows must be consecutive and ordered")
+            raise ResponseParseError("event windows must be consecutive and ordered")
 
         selected = [windows[index] for index in selected_positions]
         proposals.append(

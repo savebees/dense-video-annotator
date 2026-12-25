@@ -194,6 +194,17 @@ uv run python scripts/prepare_dataset.py /path/to/videos --output videos.jsonl
 
 相对路径以 manifest 所在目录为基准解析。每个 `video_id` 必须唯一，视频文件必须存在，`duration_ms` 的单位为毫秒。
 
+如需可复现的 train/dev/test 划分，将视频放在 `train/`、`dev/`、`test/` 等一级子目录中，并使用
+`--split-by-dir` 加输出目录：
+
+```bash
+uv run python scripts/prepare_dataset.py /path/to/videos --output manifests --split-by-dir
+```
+
+脚本会为每个 split 写一个 manifest（`manifests/train.jsonl`、`manifests/test.jsonl` 等），每条
+视频记录 `"metadata": {"split": "<目录名>"}`。直接放在根目录或放在名称不合法的 split 目录
+下的视频会被拒绝。
+
 ## 🧪 质量评估与 QA
 
 将候选标注与人工参考标注进行比较：
@@ -217,7 +228,8 @@ uv run videocap eval annotations.jsonl \
 
 给评估命令再加 `--format csv` 或 `--format markdown`，即可输出表格替代 JSON，适合贴进报告。
 单参考和多参考都支持：CSV 用 `kind` 列（`video`、`aggregate` 或 `reference`）区分行类型，
-Markdown 在多参考时会列出每项指标的最佳参考。JSON 仍是保留完整信息的格式。
+Markdown 在多参考时会列出每项指标的最佳参考。宏平均指标与 Markdown 对比表还会列出五维
+caption F1（`caption_f1_short` 到 `caption_f1_detailed`）。JSON 仍是保留完整信息的格式。
 
 从标注生成有依据的 QA：
 
@@ -234,19 +246,35 @@ uv run videocap qa annotations.jsonl --output qa.jsonl \
   --config configs/videocap.json --generated-questions 4
 ```
 
-生成的题目如果与时间定位模板题重复、同批内问题重复，或答案与其引用事件 caption 的 token
-F1 低于 `QA_ANSWER_F1_MIN`（0.5），会被拒绝并回传给模型重试。这能拦住明显偏离证据的答案，
-但只是词汇层面的检查，并非语义验证。加 `--report qa-report.json` 可输出每条题目的
-`answer_grounding_f1` 分数与 `duplicate_questions` 供人工复核。
+生成的单个题目如果与时间定位模板题重复、与已有题目重复，或答案与其引用事件 caption 的
+token F1 低于 `QA_ANSWER_F1_MIN`（0.5），只剔除该题，不会让整批失败；随后会补发一次请求，按
+差额要求模型补题，最多 `max_parse_retries` 轮。若整条回复没有可用题目或不是合法 JSON，才会
+带着错误反馈让模型重试。有剔除时会记在 QA 记录的 `rejected` 字段。这仍是词汇层面的检查。
+加 `--report qa-report.json` 可输出每条题目的 `answer_grounding_f1` 分数与 `duplicate_questions`。
+
+`qa` 会把每个视频的进度保存在 `--output-root`（默认 `qa_runs`）下的 run 目录中；用 `--run-id`
+与 `--resume` 可在校验输入与设置未变后，跳过已完成视频只重跑失败的视频：
+
+```bash
+uv run videocap qa annotations.jsonl --output qa.jsonl --output-root qa_runs --run-id train-qa
+uv run videocap qa annotations.jsonl --output qa.jsonl --output-root qa_runs --run-id train-qa --resume
+```
+
+`--max-batch-failures N` 在连续失败 N 个视频后停止并保留已完成结果；失败项写入 run 目录的
+`failures.jsonl` 并在结束时打印汇总。
+
+加 `--review-config`（另一个模型配置）和 `--report` 后，LLM 会逐条复核答案是否得到其引用事件
+caption 的支持，判定为 `supported`、`unsupported` 或 `uncertain` 并给出理由。结果只写在报告
+每条视频的 `reviews` 下，不改动 QA 记录；复核结果按视频落在 run 目录中，`--resume` 时复用。
 
 写入前，每条 QA 都会依据源事件校验 provenance：事件 ID 必须存在，证据帧必须落在引用事件内。
 
 ## TODO
 
 - [x] 完成 video-eval，支持可配置的参考标注评估指标和可复现的数据集级质量报告。
-- [x] Grounded QA 生成：确定性模板题、时间定位选择题，以及带来源校验、词汇 grounding 与去重
-  检查的 LLM 短问答。
-- [ ] QA 答案的语义评估（当前 grounding 仅做词面 F1）与一次真实的 VLM QA smoke test 记录。
+- [x] Grounded QA 生成，支持时间定位选择题、单题过滤与断点续跑。
+- [x] 可选 LLM 答案复核（`supported` / `unsupported` / `uncertain`），结果写入 QA 报告。
+- [ ] 记录一次真实的 VLM QA smoke test（当前复核路径仅在测试中用 stub 覆盖）。
 
 ## 🩷 致谢
 

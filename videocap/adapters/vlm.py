@@ -9,7 +9,7 @@ import subprocess
 from collections.abc import Callable, Mapping, Sequence
 from typing import TypeVar
 
-from videocap.adapters import ChatClient
+from videocap.adapters import ChatClient, ResponseParseError
 from videocap.adapters.llm import parse_dimensions
 from videocap.config import VLMConfig
 from videocap.prompts import (
@@ -30,7 +30,7 @@ from videocap.structured import (
 T = TypeVar("T")
 
 
-class InconsistentBoundary(ValueError):
+class InconsistentBoundary(ResponseParseError):
     """The model judged a proposed event unsupported by the visual evidence."""
 
 
@@ -100,23 +100,23 @@ def parse_boundary(
         if lines == ["STATUS: INCONSISTENT", "START_MS: NONE", "END_MS: NONE"]:
             raise InconsistentBoundary("visual evidence does not support a coherent event")
         if len(lines) != 3 or lines[0] != "STATUS: OK":
-            raise ValueError("coarse boundary response has invalid format")
+            raise ResponseParseError("coarse boundary response has invalid format")
         lines = lines[1:]
     if len(lines) != 2:
-        raise ValueError("boundary response must contain START_MS and END_MS")
+        raise ResponseParseError("boundary response must contain START_MS and END_MS")
     start_match = re.fullmatch(r"START_MS: (\d+)", lines[0])
     end_match = re.fullmatch(r"END_MS: (\d+)", lines[1])
     if not start_match or not end_match:
-        raise ValueError("boundary response must contain integer timestamps")
+        raise ResponseParseError("boundary response must contain integer timestamps")
     start_ms, end_ms = int(start_match.group(1)), int(end_match.group(1))
     if start_ms not in start_frames or end_ms not in end_frames:
-        raise ValueError(
+        raise ResponseParseError(
             "boundary timestamps must be selected from the supplied frames; "
             f"got start={start_ms}, end={end_ms}, "
             f"start_choices={tuple(start_frames)}, end_choices={tuple(end_frames)}"
         )
     if end_ms <= start_ms:
-        raise ValueError("event end must be greater than start")
+        raise ResponseParseError("event end must be greater than start")
     return start_ms, end_ms
 
 

@@ -37,6 +37,18 @@
         },
         "additionalProperties": false
       }
+    },
+    "rejected": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["index", "reason"],
+        "properties": {
+          "index": {"type": "integer", "minimum": 0},
+          "reason": {"type": "string", "minLength": 1}
+        },
+        "additionalProperties": false
+      }
     }
   },
   "additionalProperties": false
