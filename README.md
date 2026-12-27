@@ -40,6 +40,17 @@ optional LLM-written short answers; `videocap eval` scores annotations against r
 [See the full demo and output examples →](docs/examples.md) (includes the demo video and complete
 JSON for all three components).
 
+## 🖥️ Interface
+
+```bash
+uv run videocap ui        # http://127.0.0.1:8765
+```
+
+A local web workbench lists runs, starts new annotation jobs, shows live progress and
+failures, and lets you play each video beside its event timeline, captions and QA records.
+Jobs are ordinary run directories, so the CLI can resume or export them at any time. See
+[docs/ui.md](docs/ui.md) for the API and details.
+
 ## 🧭 How it works
 
 | Stage | Runs on | Output |
@@ -185,7 +196,7 @@ Paste into Claude Code, Codex or another agent:
 
 ## 📚 Documentation
 
-- [Pipeline and outputs](docs/pipeline.md)
+- [Local web interface](docs/ui.md) · [Pipeline and outputs](docs/pipeline.md)
 - [Dataset preparation, CLI and config reference](docs/reference.md)
 - [Evaluation metrics and formats](docs/eval.md) · [QA generation and review](docs/qa.md)
 - [Full examples](docs/examples.md) · [中文文档](docs/README.zh-CN.md)

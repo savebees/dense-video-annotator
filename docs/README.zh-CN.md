@@ -37,6 +37,16 @@
 
 [查看完整示例与输出 →](examples.md)（含演示视频和三个组件的完整 JSON）。
 
+## 🖥️ 界面
+
+```bash
+uv run videocap ui        # http://127.0.0.1:8765
+```
+
+本地 Web 工作台可查看运行列表、启动新的标注任务、实时查看进度与失败，并在播放器旁展示
+事件时间轴、字幕和 QA 记录。任务就是普通的 run 目录，CLI 随时可以续跑或导出。细节见
+[ui.md](ui.md)（英文）。
+
 ## 🧭 工作流程
 
 | 阶段 | 调用 | 产出 |
@@ -175,7 +185,7 @@ uv run videocap qa annotations.jsonl --output qa.jsonl \
 
 ## 📚 文档
 
-- [流水线与产物](pipeline.md)
+- [本地 Web 界面](ui.md) · [流水线与产物](pipeline.md)
 - [数据准备、CLI 与配置参考](reference.md)
 - [评估指标与格式](eval.md) · [QA 生成与复核](qa.md)
 - [完整示例](examples.md) · [English README](../README.md)

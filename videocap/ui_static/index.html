@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VideoCap — local workbench</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand"><span class="logo">VC</span><div><h1>VideoCap</h1><p>Dense video annotation workbench</p></div></div>
+  <div class="statusline"><span id="store-path"></span></div>
+</header>
+<main>
+  <section class="panel" id="new-run-panel">
+    <div class="panel-head">
+      <h2>Runs</h2>
+      <div class="actions"><button id="refresh-runs" class="ghost">Refresh</button><button id="toggle-new" class="primary">New run</button></div>
+    </div>
+    <div id="new-run" class="drawer hidden">
+      <div class="grid">
+        <label>Manifest JSONL <span class="hint">one video per line: {"video_id","video_path","duration_ms"}</span>
+          <textarea id="manifest" rows="5" placeholder='{"video_id":"demo","video_path":"assets/big-buck-bunny-demo.mp4","duration_ms":40000}'></textarea>
+          <div class="hintrow"><input id="manifest-file" type="file" accept=".jsonl,.json,.txt" hidden>
+          <button class="ghost small" id="pick-manifest">Choose manifest file…</button></div>
+          <details class="builder"><summary>Build manifest from video files on this machine</summary>
+            <textarea id="video-paths" rows="2" placeholder="/path/to/clip1.mp4&#10;/path/to/clip2.mp4"></textarea>
+            <button class="ghost small" id="build-manifest" type="button">Fill manifest from these paths</button>
+          </details></label>
+        <label>Config JSON <span class="hint">models and API key env names</span>
+          <textarea id="config" rows="5"></textarea></label>
+      </div>
+      <div class="grid three">
+        <label>Split <span class="hint">optional</span><input id="split" placeholder="e.g. test"></label>
+        <label>Base directory <span class="hint">for relative video paths</span><input id="base-dir" placeholder="current working directory"></label>
+        <label>Run ID <span class="hint">optional</span><input id="run-id" placeholder="auto"></label>
+      </div>
+      <div class="actions"><span id="new-run-msg" class="msg"></span><div><button id="check-config" class="ghost">Check config</button> <button id="start-run" class="primary">Start annotation</button></div></div>
+      <details><summary>Advanced config check</summary><p class="muted">API keys are read from the environment variable named in each model config; they are never stored here. Effective <code>max_tokens</code>, <code>max_parse_retries</code> and pipeline window sizes live in config JSON.</p></details>
+    </div>
+    <div id="runs-cards" class="cards"></div>
+    <div class="empty" id="runs-empty">No runs yet. Create one with <strong>New run</strong>, or place runs under the runs directory.</div>
+  </section>
+
+  <section class="panel hidden" id="run-panel">
+    <div class="panel-head">
+      <div><h2 id="run-title"></h2><div id="run-meta" class="muted"></div></div>
+      <div class="actions"><button id="rerun" class="ghost" hidden>Retry failed videos</button><button id="gen-qa" class="ghost">Generate template + choice QA</button><button id="export-json" class="ghost">Export JSON</button><button id="export-csv" class="ghost">Export CSV</button></div>
+    </div>
+    <div id="run-summary" class="stats"></div>
+    <div class="split-view">
+      <aside>
+        <input id="video-filter" placeholder="Filter videos…">
+        <div id="video-list"></div>
+      </aside>
+      <div id="video-detail"></div>
+    </div>
+    <div id="failures-block" class="failures hidden"><h3>Failures</h3><div id="failures-list"></div></div>
+  </section>
+</main>
+<footer>Local-first. Runs are plain directories under <code>runs/</code>; the CLI can resume or inspect them.</footer>
+<div id="toast" class="toast hidden"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

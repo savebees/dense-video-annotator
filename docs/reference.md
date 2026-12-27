@@ -139,3 +139,41 @@ uv build                   # sdist and wheel
 
 The package bundles JSON Schemas for final annotations, QA records and evaluation reports under
 `videocap/schemas/`.
+
+## Python API
+
+The same operations are available without the CLI or web UI. Functions are exported from
+the top-level `videocap` package:
+
+```python
+from videocap import Config, run_pipeline, run_status, generate_qa, run_eval
+
+config = Config.load("configs/videocap.json")
+handle = run_pipeline("videos.jsonl", config, output_root="runs", run_id="nightly")
+print(handle.run_id, handle.finished, handle.failures_by_stage())
+records = handle.annotations()            # list[dict], in manifest order
+qa = generate_qa(records, output="qa.jsonl")  # QARunResult with summary
+report = run_eval(records, ["references.jsonl"])  # dict, v0.1 or v0.2 report
+```
+
+| Function | Purpose |
+| --- | --- |
+| `run_pipeline(manifest, config, output_root="runs", run_id=None, resume=False, split=None)` | Same as `videocap run`; returns a `RunHandle`. |
+| `run_status(run_dir)` | Read an existing run directory as a `RunHandle` (from `summary.json` or reconstructed from artifacts). |
+| `generate_qa(annotations, output=..., config=None, ...)` | Same as `videocap qa`; `annotations` may be a JSONL path or a list of records. Returns a `QARunResult`. |
+| `run_eval(candidates, references, split="unspecified", tokenizer="cjk_char")` | Same as `videocap eval`; `references` is a list of paths, `NAME=PATH` strings or `ReferenceSet`s. Returns the report dict. |
+
+`RunHandle` exposes `run_dir`, `summary`, `finished`, `annotations()`, `failures()`,
+`failures_by_stage()` and `annotations_path` / `failures_path`. Model keys are read from the
+environment named by `config.vlm.api_key_env` and `config.llm.api_key_env`, exactly as in the
+CLI.
+
+### Manifest from explicit files
+
+```bash
+uv run python scripts/create_manifest.py clip1.mp4 clip2.mp4 --output videos.jsonl --split test
+```
+
+Writes one record per file with absolute video paths, `ffprobe` durations, sanitized
+`video_id`s (deduplicated with `_2`, `_3` suffixes) and optional `metadata.split`. The web UI
+uses the same builder behind "Build manifest".

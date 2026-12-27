@@ -190,6 +190,13 @@ def _parser() -> argparse.ArgumentParser:
         metavar="N",
         help="Stop the batch after N consecutive failed videos (saved results are kept)",
     )
+    ui = subcommands.add_parser("ui", help="Start the local web interface for runs and results")
+    ui.add_argument("--host", default="127.0.0.1", help="Interface to bind")
+    ui.add_argument("--port", type=int, default=8765, help="Port to listen on")
+    ui.add_argument("--runs-root", default="runs", help="Directory holding annotation runs")
+    ui.add_argument(
+        "--open", action="store_true", dest="open_browser", help="Open the interface in a browser"
+    )
     return parser
 
 
@@ -268,6 +275,11 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(args.output)
         print(_format_qa_report(result), file=sys.stderr)
+        return 0
+    if args.command == "ui":
+        from videocap.ui import serve
+
+        serve(args.host, args.port, runs_root=args.runs_root, open_browser=args.open_browser)
         return 0
     raise AssertionError(f"unknown command: {args.command}")
 

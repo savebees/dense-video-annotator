@@ -34,6 +34,7 @@ include = ["videocap*"]
 
 [tool.setuptools.package-data]
 "videocap.schemas" = ["*.json"]
+videocap = ["ui_static/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
