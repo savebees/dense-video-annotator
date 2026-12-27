@@ -1,0 +1,141 @@
+# Reference
+
+Data rules, manifests and the complete command-line surface.
+
+## Dataset preparation
+
+Generate a manifest from a video directory with the helper script; it scans recursively and reads
+each duration with `ffprobe`:
+
+```bash
+uv run python scripts/prepare_dataset.py /path/to/videos --output videos.jsonl
+```
+
+Each UTF-8 JSONL line is one video:
+
+```json
+{"video_id":"video_001","video_path":"videos/video_001.mp4","duration_ms":68320}
+{"video_id":"video_002","video_path":"videos/video_002.mp4","duration_ms":124500}
+```
+
+Rules:
+
+- Relative `video_path` values resolve from the manifest's own directory.
+- `video_id` is derived from the relative path with `/` replaced by `__` and the suffix removed.
+- Every `video_id` must be unique, every file must exist, and `duration_ms` is in milliseconds.
+- When a video stream has no header duration, the end of its last packet is used.
+
+### Reproducible splits
+
+Put videos under first-level directories such as `train/`, `dev/` and `test/`, then pass
+`--split-by-dir` with an output directory:
+
+```bash
+uv run python scripts/prepare_dataset.py /path/to/videos --output manifests --split-by-dir
+```
+
+- Writes one manifest per split: `manifests/train.jsonl`, `manifests/test.jsonl`, ...
+- Adds `"metadata": {"split": "<directory>"}` to each record.
+- Rejects videos placed directly in the root and split directory names that are not plain names
+  (letters, digits, `.`, `_`, `-`).
+
+`videocap run` copies a record's `metadata.split` into its annotation record; `--split NAME` tags an
+untagged manifest at run time. `qa` and `eval` then read the split from the records when their
+`--split` is omitted.
+
+## CLI reference
+
+### `videocap run`
+
+```text
+videocap run MANIFEST --config CONFIG [--output-root runs] [--run-id ID]
+              [--resume] [--split NAME]
+```
+
+| Flag | Meaning |
+| --- | --- |
+| `manifest` | JSONL manifest of videos. |
+| `--config` | Model and pipeline config, required. |
+| `--output-root` | Directory that holds run directories (default `runs`). |
+| `--run-id` | Explicit run directory name; required with `--resume`. |
+| `--resume` | Reuse a run after verifying the manifest and config hashes. |
+| `--split NAME` | Tag every sample with a split label; cannot be combined with `--resume`. |
+
+Before any model client is created, every video is probed with `ffprobe`; a manifest `duration_ms`
+that differs from the video stream duration by more than 500 ms stops the run. See
+[pipeline.md](pipeline.md) for stages, files and resume semantics.
+
+### `videocap eval`
+
+```text
+videocap eval CANDIDATES REFERENCE [REFERENCE ...] --output REPORT
+              [--split NAME] [--format json|csv|markdown]
+              [--tokenizer cjk_char|cjk_bigram]
+```
+
+`REFERENCE` is a path (name from the file stem) or `NAME=PATH`. One reference produces the
+`v0.1` report; several produce the multi-reference `v0.2` report. See [eval.md](eval.md).
+
+### `videocap qa`
+
+```text
+videocap qa ANNOTATIONS --output QA_JSONL [--split NAME] [--no-choices]
+              [--config CONFIG] [--generated-questions N]
+              [--report REPORT] [--output-root qa_runs] [--run-id ID] [--resume]
+              [--review-config CONFIG] [--max-batch-failures N]
+```
+
+| Flag | Meaning |
+| --- | --- |
+| `--no-choices` | Omit deterministic temporal-grounding multiple-choice items. |
+| `--config` | LLM config for generated short answers. |
+| `--generated-questions` | Number of generated items requested per video (default 4). |
+| `--report` | Path for the QA quality report. |
+| `--output-root` | Directory holding QA run checkpoints (default `qa_runs`). |
+| `--run-id`, `--resume` | Continue a QA run, skipping completed videos. |
+| `--review-config` | Model config used to review every exported answer; requires `--report`. |
+| `--max-batch-failures` | Stop after this many consecutive failed videos. |
+
+See [qa.md](qa.md) for filtering, review verdicts and report fields.
+
+## Configuration keys
+
+Configuration lives in one JSON file. API keys are never placed in it; each model names the
+environment variable that holds its key.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `pipeline.window_ms` | `24000` | Processing window length. |
+| `pipeline.overlap_ms` | `2000` | Overlap between consecutive windows; must be smaller than `window_ms`. |
+| `pipeline.evidence_frames` | `8` | Frames sampled per window (at least 2). |
+| `pipeline.output_name` | `annotations.jsonl` | Plain `.jsonl` filename of the final records. |
+| `vlm.*`, `llm.*` | see below | Per-model endpoint settings. |
+
+| Model key | Default | Meaning |
+| --- | --- | --- |
+| `base_url`, `api_key_env`, `model` | required | OpenAI-compatible endpoint, env var name for its key, model id. |
+| `timeout_sec` | `120` | Per-request timeout. |
+| `max_retries` | `2` | Transport-level retries in the OpenAI client. |
+| `max_parse_retries` | `2` | Format-error retries with the validation error fed back to the model. |
+| `max_tokens` | unset | Output cap for requests of this model; omit for the provider default. |
+| `extra_body` | `{}` | Extra JSON fields merged into each request. |
+| `vlm.frame_height` | `460` | Height frames are scaled to before JPEG encoding. |
+
+## Environment and requirements
+
+- Python 3.10 or newer.
+- `ffmpeg` and `ffprobe` on `PATH` (frame extraction and duration probing).
+- Outbound access to the configured VLM and LLM endpoints.
+- One API key environment variable per model, as named in the config.
+
+## Development
+
+```bash
+uv sync --locked           # install runtime and dev dependencies
+uv run ruff check .        # lint
+uv run pytest              # tests (no network or model calls)
+uv build                   # sdist and wheel
+```
+
+The package bundles JSON Schemas for final annotations, QA records and evaluation reports under
+`videocap/schemas/`.
