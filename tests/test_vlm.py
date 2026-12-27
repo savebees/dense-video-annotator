@@ -11,6 +11,8 @@ from videocap.adapters.vlm import (
     parse_boundary,
     uniform_timestamps,
 )
+from videocap.config import PipelineConfig
+from videocap.pipeline import VideoCap
 from videocap.structured import EventProposal, ProcessingWindow, VideoSample
 
 
@@ -173,3 +175,92 @@ def test_vlm_boundary_review_returns_none_when_event_is_inconsistent():
     sample = VideoSample("clip", Path("clip.mp4"), 24_000)
 
     assert vlm.review_event_boundary(sample, event, (window,)) is None
+
+
+def test_frame_cache_is_scoped_to_the_current_video_and_released(monkeypatch):
+    commands = []
+
+    def run(command, **kwargs):
+        commands.append(command)
+        return SimpleNamespace(stdout=b"jpeg")
+
+    monkeypatch.setattr("videocap.adapters.vlm.subprocess.run", run)
+    vlm = VLM.__new__(VLM)
+    vlm.frame_height = 460
+    vlm._frames = {}
+    first = VideoSample("one", Path("one.mp4"), 4_000)
+    second = VideoSample("two", Path("two.mp4"), 4_000)
+
+    assert vlm._image(first, 0).startswith("data:image/jpeg;base64,")
+    vlm._image(first, 0)  # served from cache
+    assert len(commands) == 1
+    vlm._image(second, 0)  # switching videos drops the first video's frame
+    assert len(vlm._frames) == 1 and next(iter(vlm._frames))[0] == str(second.video_path)
+    assert len(commands) == 2
+
+    vlm.release_frames()
+    assert vlm._frames == {}
+    vlm._image(second, 0)
+    assert len(commands) == 3  # released frames are re-extracted if needed
+
+
+def test_pipeline_releases_cached_frames_after_success_and_failure(tmp_path):
+    class TrackingVLM:
+        def __init__(self, fail=False):
+            self.fail = fail
+            self.released = 0
+
+        def caption_window(self, sample, window):
+            if self.fail:
+                raise RuntimeError("boom")
+            from videocap.structured import DIMENSIONS, WindowCaption
+
+            return WindowCaption(
+                window.window_id, {d: "x" for d in DIMENSIONS}, window.evidence_frames_ms
+            )
+
+        def review_event_boundary(self, sample, proposal, windows):
+            from videocap.structured import EventWindow
+
+            return EventWindow(
+                proposal.event_id,
+                proposal.start_ms,
+                proposal.end_ms - 1,
+                (proposal.start_ms, proposal.end_ms - 1),
+            )
+
+        def caption_event(self, sample, event):
+            from videocap.structured import EventCaption
+
+            return EventCaption(event, "caption", event.evidence_frames_ms)
+
+        def release_frames(self):
+            self.released += 1
+
+    class LLMStub:
+        def propose_events(self, windows, captions):
+            from videocap.structured import EventProposal
+
+            return (
+                EventProposal("event_0000", (windows[0].window_id,), "short", 0, windows[0].end_ms),
+            )
+
+        def merge_global_caption(self, windows, captions, events):
+            from videocap.structured import DIMENSIONS
+
+            return {d: "x" for d in DIMENSIONS}
+
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"x")
+    sample = VideoSample("clip", video, 2_000)
+    config = PipelineConfig(window_ms=2_000, overlap_ms=0, evidence_frames=2)
+    pipeline = VideoCap(TrackingVLM(), LLMStub(), config)
+    pipeline.process(sample, tmp_path / "ok")
+    assert pipeline.vlm.released == 1
+
+    failing = VideoCap(TrackingVLM(fail=True), LLMStub(), config)
+    from videocap.pipeline import PipelineStageError
+
+    with pytest.raises(PipelineStageError):
+        failing.process(sample, tmp_path / "bad")
+    assert failing.vlm.released == 1

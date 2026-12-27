@@ -45,6 +45,7 @@
         "required": ["index", "reason"],
         "properties": {
           "index": {"type": "integer", "minimum": 0},
+          "category": {"type": "string", "minLength": 1},
           "reason": {"type": "string", "minLength": 1}
         },
         "additionalProperties": false

@@ -6,6 +6,7 @@ import argparse
 import json
 import sys
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +14,13 @@ from videocap.adapters.llm import LLM
 from videocap.adapters.vlm import VLM
 from videocap.config import Config
 from videocap.dataset import load_manifest
-from videocap.eval import ReferenceSet, evaluate_dataset, evaluate_references
+from videocap.eval import (
+    DEFAULT_TOKENIZER,
+    TOKENIZER_MODES,
+    ReferenceSet,
+    evaluate_dataset,
+    evaluate_references,
+)
 from videocap.io import atomic_write_json, atomic_write_text
 from videocap.pipeline import VideoCap
 from videocap.qa_runner import run_qa
@@ -69,7 +76,12 @@ def _format_qa_report(result: Any) -> str:
         f"qa run {summary['run_id']}: {summary['succeeded']}/{summary['videos']} videos succeeded, "
         f"{summary['failed']} failed"
     )
-    if summary.get("stopped_early"):
+    if summary.get("interrupted"):
+        line += (
+            " (interrupted; completed videos are saved — continue with "
+            f"--run-id {summary['run_id']} --resume)"
+        )
+    elif summary.get("stopped_early"):
         line += " (stopped early)"
     if summary["failed"]:
         line += (
@@ -108,6 +120,10 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Resume an existing --run-id after verifying manifest and config hashes",
     )
+    command.add_argument(
+        "--split",
+        help="Split label for unannotated videos; defaults to each video's metadata.split",
+    )
     evaluate = subcommands.add_parser("eval", help="Evaluate annotations against references")
     evaluate.add_argument("candidates")
     evaluate.add_argument(
@@ -123,6 +139,15 @@ def _parser() -> argparse.ArgumentParser:
         choices=("json", "csv", "markdown"),
         default="json",
         help="Report format written to --output (default: json)",
+    )
+    evaluate.add_argument(
+        "--tokenizer",
+        choices=TOKENIZER_MODES,
+        default=DEFAULT_TOKENIZER,
+        help=(
+            "CJK tokenization for lexical metrics (default: cjk_char; "
+            "cjk_bigram also scores word order)"
+        ),
     )
     qa = subcommands.add_parser("qa", help="Derive grounded QA examples from annotations")
     qa.add_argument("annotations")
@@ -173,6 +198,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "run":
         config = Config.load(args.config)
         samples = load_manifest(args.manifest, verify_durations=True)
+        if args.split:
+            if args.resume:
+                raise ValueError(
+                    "--split cannot be combined with --resume (config/manifest must match)"
+                )
+            samples = tuple(
+                replace(sample, metadata={**sample.metadata, "split": args.split})
+                for sample in samples
+            )
         pipeline = VideoCap(VLM(config.vlm), LLM(config.llm), config.pipeline)
         result = run(
             pipeline,
@@ -194,9 +228,15 @@ def main(argv: list[str] | None = None) -> int:
                 candidates,
                 reference_sets[0].records,
                 split=args.split,
+                tokenizer=args.tokenizer,
             )
         else:
-            report = evaluate_references(candidates, reference_sets, split=args.split)
+            report = evaluate_references(
+                candidates,
+                reference_sets,
+                split=args.split,
+                tokenizer=args.tokenizer,
+            )
         output_path = Path(args.output).expanduser()
         if args.format == "json":
             atomic_write_json(output_path, report)

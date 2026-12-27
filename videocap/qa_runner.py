@@ -15,7 +15,7 @@ from typing import Any
 from videocap.adapters.llm import LLM
 from videocap.io import atomic_write_json, atomic_write_jsonl
 from videocap.qa import build_qa_record, generate_qa, qa_quality_report, validate_qa_provenance
-from videocap.qa_review import review_examples
+from videocap.qa_review import review_missing_examples, summarize_reviews
 from videocap.schema import validate_qa_record
 
 _RUN_SCHEMA = "videocap-qa-run/v0.1"
@@ -50,6 +50,17 @@ def _load_jsonl(path: Path) -> list[Mapping[str, Any]]:
     return records
 
 
+def _resolve_split(record: Mapping[str, Any], requested: str) -> str:
+    """Use the explicit split, else the record's own ``split``, else ``unspecified``."""
+
+    if requested != "unspecified":
+        return requested
+    record_split = record.get("split")
+    if isinstance(record_split, str) and record_split.strip():
+        return record_split.strip()
+    return requested
+
+
 def _build_document(
     record: Mapping[str, Any],
     *,
@@ -58,9 +69,10 @@ def _build_document(
     llm: LLM | None,
     generated_questions: int,
 ) -> dict[str, Any]:
-    document = build_qa_record(record, split=split, include_choices=include_choices)
+    effective_split = _resolve_split(record, split)
+    document = build_qa_record(record, split=effective_split, include_choices=include_choices)
     if llm is not None:
-        generated = generate_qa(record, llm, split=split, count=generated_questions)
+        generated = generate_qa(record, llm, split=effective_split, count=generated_questions)
         document["examples"].extend(generated["examples"])
         if generated.get("rejected"):
             document["rejected"] = generated["rejected"]
@@ -94,12 +106,12 @@ def run_qa(
     everything finished so far; resuming with the same run ID continues from there.
 
     When ``review_llm`` is given, every QA example of a newly generated video is also
-    reviewed by an LLM against the captions of its cited events. The finished reviews
-    for a video are saved as ``review/<video_id>.json`` inside the run directory; a
-    video whose review failed keeps its checkpointed QA but is retried on resume, so
-    the review is not re-done for videos that already have one. Review verdicts are
-    reported under ``reviews`` in the quality report only; they never change or
-    remove generated examples.
+    reviewed by an LLM against the captions of its cited events. All pending examples
+    of a video go in one reviewer request; verdicts are checkpointed per ``qa_id`` as
+    ``review/<video_id>.json`` right after each successful batch, so a failed or
+    interrupted review can be resumed for just the missing items. Review verdicts
+    appear under ``reviews`` in the quality report (with a top-level
+    ``review_summary``) only; they never change or remove generated examples.
     """
 
     if generated_questions < 1:
@@ -147,6 +159,18 @@ def run_qa(
         if video_id in ids:
             raise ValueError(f"duplicate video_id in QA input: {video_id}")
         ids.append(video_id)
+    if split == "unspecified":
+        record_splits = {
+            record["split"].strip()
+            for record in records
+            if isinstance(record.get("split"), str) and record["split"].strip()
+        }
+        if len(record_splits) > 1:
+            raise ValueError(
+                "QA input mixes splits "
+                + ", ".join(sorted(record_splits))
+                + "; pass --split explicitly or split the annotations first"
+            )
     input_sha = hashlib.sha256(
         json.dumps(list(records), sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
@@ -184,12 +208,10 @@ def run_qa(
             documents_by_id[str(video_id)] = document
         if review_llm is not None:
             review_dir = run_dir / "review"
-            for document in documents_by_id.values():
-                saved_review = review_dir / f"{document['video_id']}.json"
-                if saved_review.is_file():
-                    reviews_by_id[str(document["video_id"])] = json.loads(
-                        saved_review.read_text(encoding="utf-8")
-                    )
+            for path in sorted(review_dir.glob("*.json")) if review_dir.is_dir() else ():
+                saved = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(saved, Mapping):
+                    reviews_by_id.setdefault(path.stem, {}).update(saved)
     else:
         run_dir.mkdir(parents=True, exist_ok=False)
         atomic_write_json(
@@ -225,23 +247,22 @@ def run_qa(
     def write_report() -> None:
         if report_path is None:
             return
-        quality = {
-            "schema_version": _REPORT_SCHEMA,
-            "videos": [
-                {
-                    "video_id": document["video_id"],
-                    "split": document["split"],
-                    **qa_quality_report(document, record),
-                    **(
-                        {"reviews": reviews_by_id[str(document["video_id"])]}
-                        if review_llm is not None and str(document["video_id"]) in reviews_by_id
-                        else {}
-                    ),
-                }
-                for record in records
-                if (document := documents_by_id.get(str(record["video_id"]))) is not None
-            ],
-        }
+        videos = []
+        for record in records:
+            document = documents_by_id.get(str(record["video_id"]))
+            if document is None:
+                continue
+            entry = {
+                "video_id": document["video_id"],
+                "split": document["split"],
+                **qa_quality_report(document, record),
+            }
+            if review_llm is not None:
+                entry["reviews"] = reviews_by_id.get(str(record["video_id"]), {})
+            videos.append(entry)
+        quality: dict[str, Any] = {"schema_version": _REPORT_SCHEMA, "videos": videos}
+        if review_llm is not None:
+            quality["review_summary"] = summarize_reviews(videos)
         atomic_write_json(report_path, quality)
 
     def write_run_files() -> None:
@@ -252,25 +273,43 @@ def run_qa(
     write_run_files()
     consecutive_failures = 0
     stopped_early = False
+    interrupted = False
     for record in records:
         video_id = str(record["video_id"])
-        if video_id in documents_by_id:
+        existing_document = documents_by_id.get(video_id)
+        if existing_document is not None and (
+            review_llm is None
+            or all(
+                example["qa_id"] in reviews_by_id.get(video_id, {})
+                for example in existing_document["examples"]
+            )
+        ):
             continue
         try:
-            document = _build_document(
-                record,
-                split=split,
-                include_choices=include_choices,
-                llm=generate_llm,
-                generated_questions=generated_questions,
-            )
-            if review_llm is not None and video_id not in reviews_by_id:
-                results = review_examples(document["examples"], record, review_llm)
-                atomic_write_json(run_dir / "review" / f"{video_id}.json", results)
-                reviews_by_id[video_id] = results
+            document = existing_document
+            if document is None:
+                document = _build_document(
+                    record,
+                    split=split,
+                    include_choices=include_choices,
+                    llm=generate_llm,
+                    generated_questions=generated_questions,
+                )
+            if review_llm is not None:
+                already = reviews_by_id.get(video_id, {})
+                results = review_missing_examples(document["examples"], record, review_llm, already)
+                merged = {**already, **results}
+                atomic_write_json(run_dir / "review" / f"{video_id}.json", merged)
+                reviews_by_id[video_id] = merged
+                for example in document["examples"]:
+                    if example["qa_id"] not in reviews_by_id[video_id]:
+                        raise ValueError(f"review for {video_id!r} is missing {example['qa_id']}")
             documents_by_id[video_id] = document
             failures.pop(video_id, None)
             consecutive_failures = 0
+        except KeyboardInterrupt:
+            interrupted = True
+            break
         except Exception as exc:
             failures[video_id] = {
                 "video_id": video_id,
@@ -292,6 +331,7 @@ def run_qa(
         "succeeded": len(documents_by_id),
         "failed": len(failures),
         "stopped_early": stopped_early,
+        "interrupted": interrupted,
         "duration_sec": round(time.perf_counter() - started, 3),
     }
     atomic_write_json(run_dir / "summary.json", summary)

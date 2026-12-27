@@ -1,3 +1,4 @@
+import json
 from collections import Counter
 
 import pytest
@@ -329,3 +330,66 @@ def test_evaluate_dataset_rejects_duplicate_ids_and_misaligned_sets():
         evaluate_dataset([record, record], [record])
     with pytest.raises(ValueError, match="sets must match"):
         evaluate_dataset([record], [_record("other")])
+
+
+def test_cjk_bigram_tokenizer_scores_neighbouring_character_pairs_and_keeps_latin_words():
+    assert _tokens("兔子 rabbit，奔跑", "cjk_bigram") == Counter(
+        {"兔子": 1, "rabbit": 1, "奔跑": 1}
+    )
+    assert _tokens("兔", "cjk_bigram") == Counter({"兔": 1})
+
+
+def test_cjk_bigram_penalizes_reversed_character_order_where_char_mode_does_not():
+    left = "大兔子走进草地。"
+    reversed_order = "大兔子出走进草地。"
+    swapped = "大兔子出进走草地。"
+
+    assert _f1(left, swapped, "cjk_char") == pytest.approx(
+        _f1(left, reversed_order, "cjk_char"), abs=1e-9
+    )
+    assert _f1(left, swapped, "cjk_bigram") < _f1(left, reversed_order, "cjk_bigram")
+    assert _f1(left, left, "cjk_bigram") == 1.0
+
+
+def test_evaluate_record_and_dataset_propagate_explicit_tokenizer_and_default_to_char():
+    from videocap.eval import evaluate_dataset
+
+    record = _record()
+    default = evaluate_record(record, record)
+    bigram = evaluate_record(record, record, tokenizer="cjk_bigram")
+    assert default == bigram  # identical text scores 1/0 under both tokenizers
+    dataset = evaluate_dataset([record], [record], tokenizer="cjk_bigram")
+    assert dataset["tokenizer"] == "cjk_bigram"
+    assert evaluate_dataset([record], [record])["tokenizer"] == "cjk_char"
+    with pytest.raises(ValueError, match="unknown tokenizer"):
+        evaluate_record(record, record, tokenizer="word")
+
+
+def test_cli_eval_tokenizer_option_is_recorded_in_report(tmp_path):
+    from videocap.cli import main
+    from videocap.io import atomic_write_jsonl
+
+    record = _record(video_id="demo")
+    record["captions"] = {key: "兔子走进草地。" for key in record["captions"]}
+    record["events"][0]["caption"] = "兔子走进草地。"
+    candidates = tmp_path / "c.jsonl"
+    references = tmp_path / "r.jsonl"
+    atomic_write_jsonl(candidates, [record])
+    atomic_write_jsonl(references, [record])
+    output = tmp_path / "report.json"
+
+    assert (
+        main(
+            [
+                "eval",
+                str(candidates),
+                str(references),
+                "--output",
+                str(output),
+                "--tokenizer",
+                "cjk_bigram",
+            ]
+        )
+        == 0
+    )
+    assert json.loads(output.read_text())["tokenizer"] == "cjk_bigram"

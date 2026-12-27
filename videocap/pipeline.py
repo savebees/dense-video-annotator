@@ -73,8 +73,20 @@ class VideoCap:
             raise PipelineStageError(name, exc) from exc
 
     def process(self, sample: VideoSample, output_dir: Path) -> Mapping[str, Any]:
-        """Annotate one video and retain each inspectable stage."""
+        """Annotate one video and retain each inspectable stage.
 
+        Frames are cached only for the video currently being processed; the cache is
+        released whatever the outcome so long batches keep bounded memory.
+        """
+
+        try:
+            return self._process(sample, output_dir)
+        finally:
+            release = getattr(self.vlm, "release_frames", None)
+            if callable(release):
+                release()
+
+    def _process(self, sample: VideoSample, output_dir: Path) -> Mapping[str, Any]:
         output_dir.mkdir(parents=True, exist_ok=False)
         with self._stage("planning"):
             windows = processing_windows(sample.duration_ms, self.config)
@@ -161,6 +173,9 @@ class VideoCap:
                 for caption in event_captions
             ],
         }
+        split = sample.metadata.get("split")
+        if isinstance(split, str) and split.strip():
+            record["split"] = split.strip()
         validate_record(record)
         return record
 

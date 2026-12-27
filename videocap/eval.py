@@ -30,14 +30,44 @@ _CJK_RANGES = (
     "\uac00-\ud7af"  # Hangul syllables
 )
 _TOKEN_PATTERN = re.compile(rf"[{_CJK_RANGES}]|[^\W{_CJK_RANGES}]+", re.UNICODE)
+_CJK_RUN_PATTERN = re.compile(rf"[{_CJK_RANGES}]+|[^\W{_CJK_RANGES}]+", re.UNICODE)
+TOKENIZER_MODES = ("cjk_char", "cjk_bigram")
+DEFAULT_TOKENIZER = "cjk_char"
+_TOKENIZER_MODES = TOKENIZER_MODES
 _TIE_TOLERANCE = 1e-9
 _LOWER_IS_BETTER = frozenset({"temporal_coverage_delta", "hallucination"})
 
 
-def _tokens(text: str) -> Counter[str]:
-    # CJK text has no word spaces; tokenize those scripts per character so F1
-    # reflects caption similarity instead of matching whole clauses.
-    return Counter(token.casefold() for token in _TOKEN_PATTERN.findall(text))
+def _validate_tokenizer(tokenizer: str) -> str:
+    if tokenizer not in _TOKENIZER_MODES:
+        raise ValueError(
+            f"unknown tokenizer {tokenizer!r}; choose one of {', '.join(_TOKENIZER_MODES)}"
+        )
+    return tokenizer
+
+
+def _tokens(text: str, tokenizer: str = DEFAULT_TOKENIZER) -> Counter[str]:
+    """Tokenize text for lexical metrics.
+
+    Latin words stay whole words. CJK text has no word spaces:
+    ``cjk_char`` (the default, historical behaviour) counts each CJK character;
+    ``cjk_bigram`` counts overlapping character bigrams inside CJK runs, which also
+    measures local word order (single CJK characters in a run contribute one unigram).
+    """
+
+    _validate_tokenizer(tokenizer)
+    if tokenizer == "cjk_char":
+        return Counter(token.casefold() for token in _TOKEN_PATTERN.findall(text))
+    tokens: list[str] = []
+    for run in _CJK_RUN_PATTERN.findall(text):
+        if not re.fullmatch(rf"[{_CJK_RANGES}]+", run):
+            tokens.append(run.casefold())
+            continue
+        if len(run) == 1:
+            tokens.append(run)
+        else:
+            tokens.extend(run[index : index + 2] for index in range(len(run) - 1))
+    return Counter(tokens)
 
 
 def _overlap(candidate: Counter[str], reference: Counter[str]) -> int:
@@ -49,9 +79,9 @@ def _precision(candidate: Counter[str], reference: Counter[str]) -> float:
     return _overlap(candidate, reference) / count if count else 1.0
 
 
-def _f1(candidate: str, reference: str) -> float:
-    candidate_tokens = _tokens(candidate)
-    reference_tokens = _tokens(reference)
+def _f1(candidate: str, reference: str, tokenizer: str = DEFAULT_TOKENIZER) -> float:
+    candidate_tokens = _tokens(candidate, tokenizer)
+    reference_tokens = _tokens(reference, tokenizer)
     overlap = _overlap(candidate_tokens, reference_tokens)
     candidate_count = sum(candidate_tokens.values())
     reference_count = sum(reference_tokens.values())
@@ -112,9 +142,11 @@ def evaluate_record(
     reference: Mapping[str, Any],
     *,
     thresholds: Mapping[str, float] = DEFAULT_THRESHOLDS,
+    tokenizer: str = DEFAULT_TOKENIZER,
 ) -> dict[str, Any]:
     """Evaluate one annotation against a reference and apply acceptance thresholds."""
 
+    _validate_tokenizer(tokenizer)
     validate_record(candidate)
     validate_record(reference)
     if candidate["video_id"] != reference["video_id"]:
@@ -123,7 +155,11 @@ def evaluate_record(
         raise ValueError("candidate and reference duration_ms must match")
 
     caption_scores = {
-        dimension: _f1(candidate["captions"][dimension], reference["captions"][dimension])
+        dimension: _f1(
+            candidate["captions"][dimension],
+            reference["captions"][dimension],
+            tokenizer=tokenizer,
+        )
         for dimension in DIMENSIONS
     }
     matches = _match_events(candidate["events"], reference["events"])
@@ -134,6 +170,7 @@ def evaluate_record(
         _f1(
             candidate["events"][candidate_index]["caption"],
             reference["events"][reference_index]["caption"],
+            tokenizer=tokenizer,
         )
         for candidate_index, reference_index, _ in matches
     ) / max(len(candidate["events"]), len(reference["events"]))
@@ -152,10 +189,14 @@ def evaluate_record(
         "temporal_coverage": candidate_coverage,
         "temporal_coverage_delta": abs(candidate_coverage - reference_coverage),
         "consistency": _precision(
-            _tokens(candidate["captions"]["detailed"]),
-            _tokens(candidate_event_text),
+            _tokens(candidate["captions"]["detailed"], tokenizer),
+            _tokens(candidate_event_text, tokenizer),
         ),
-        "hallucination": 1.0 - _precision(_tokens(candidate_all_text), _tokens(reference_all_text)),
+        "hallucination": 1.0
+        - _precision(
+            _tokens(candidate_all_text, tokenizer),
+            _tokens(reference_all_text, tokenizer),
+        ),
     }
     accepted = all(
         metrics[name] <= threshold if name in _LOWER_IS_BETTER else metrics[name] >= threshold
@@ -172,15 +213,41 @@ def evaluate_record(
     }
 
 
+def _dataset_split(
+    split: str,
+    *groups: Sequence[Mapping[str, Any]],
+) -> str:
+    """Resolve the report split when the caller did not specify one.
+
+    Uses the unique ``split`` value carried by the records; mixed labels or no labels
+    fall back to ``unspecified`` so reports from untagged data keep the old behaviour.
+    """
+
+    if split != "unspecified":
+        return split
+    labels = {
+        record["split"].strip()
+        for group in groups
+        for record in group
+        if isinstance(record.get("split"), str) and record["split"].strip()
+    }
+    if len(labels) == 1:
+        return next(iter(labels))
+    return split
+
+
 def evaluate_dataset(
     candidates: Sequence[Mapping[str, Any]],
     references: Sequence[Mapping[str, Any]],
     *,
     split: str = "unspecified",
     thresholds: Mapping[str, float] = DEFAULT_THRESHOLDS,
+    tokenizer: str = DEFAULT_TOKENIZER,
 ) -> dict[str, Any]:
     """Evaluate an aligned dataset and return per-video and macro metrics."""
 
+    _validate_tokenizer(tokenizer)
+    split = _dataset_split(split, candidates, references)
     candidate_by_id = {record["video_id"]: record for record in candidates}
     reference_by_id = {record["video_id"]: record for record in references}
     if len(candidate_by_id) != len(candidates) or len(reference_by_id) != len(references):
@@ -188,7 +255,12 @@ def evaluate_dataset(
     if candidate_by_id.keys() != reference_by_id.keys():
         raise ValueError("candidate and reference video_id sets must match")
     records = [
-        evaluate_record(candidate_by_id[video_id], reference_by_id[video_id], thresholds=thresholds)
+        evaluate_record(
+            candidate_by_id[video_id],
+            reference_by_id[video_id],
+            thresholds=thresholds,
+            tokenizer=tokenizer,
+        )
         for video_id in sorted(candidate_by_id)
     ]
     metric_names = tuple(records[0]["metrics"])
@@ -209,6 +281,7 @@ def evaluate_dataset(
         "schema_version": "videocap-eval/v0.1",
         "split": split,
         "thresholds": dict(thresholds),
+        "tokenizer": tokenizer,
         "videos": len(records),
         "accepted": sum(record["accepted"] for record in records),
         "aggregate": aggregate,
@@ -242,6 +315,7 @@ def evaluate_references(
     *,
     split: str = "unspecified",
     thresholds: Mapping[str, float] = DEFAULT_THRESHOLDS,
+    tokenizer: str = DEFAULT_TOKENIZER,
 ) -> dict[str, Any]:
     """Evaluate one candidate set against several named references and compare them.
 
@@ -263,6 +337,7 @@ def evaluate_references(
         if reference_ids != set(candidate_ids):
             raise ValueError(f"reference {reference.name!r} video_id set must match the candidates")
 
+    split = _dataset_split(split, candidates, *(reference.records for reference in references))
     expected_ids = sorted(candidate_ids)
     entries: list[dict[str, Any]] = []
     metric_names: tuple[str, ...] | None = None
@@ -272,6 +347,7 @@ def evaluate_references(
             reference.records,
             split=split,
             thresholds=thresholds,
+            tokenizer=tokenizer,
         )
         report_ids = tuple(row["video_id"] for row in report["records"])
         if report_ids != tuple(expected_ids):
@@ -338,6 +414,7 @@ def evaluate_references(
         "schema_version": "videocap-eval/v0.2",
         "split": split,
         "thresholds": dict(thresholds),
+        "tokenizer": tokenizer,
         "videos": len(candidate_ids),
         "references": entries,
         "comparison": comparison,
@@ -347,6 +424,8 @@ def evaluate_references(
 
 __all__ = [
     "DEFAULT_THRESHOLDS",
+    "DEFAULT_TOKENIZER",
+    "TOKENIZER_MODES",
     "ReferenceSet",
     "evaluate_dataset",
     "evaluate_record",

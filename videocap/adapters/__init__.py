@@ -23,6 +23,18 @@ class ResponseParseError(ValueError):
     """
 
 
+class ResponseTruncatedError(RuntimeError):
+    """The provider stopped the completion at the output-token limit.
+
+    This usually means ``max_tokens`` is too small for the model, especially for
+    reasoning models that spend budget before emitting visible content.
+    """
+
+
+class EmptyResponseError(RuntimeError):
+    """The model returned no visible content."""
+
+
 _PARSE_RETRY_MESSAGE = (
     "Your previous response could not be parsed: {error}\n"
     "Return a corrected response that follows the requested format exactly, "
@@ -39,6 +51,7 @@ class ChatClient:
         self.extra_body = dict(config.extra_body)
         self.max_parse_retries = config.max_parse_retries
         self.max_tokens = config.max_tokens
+        self.last_finish_reason: str | None = None
         self.client = OpenAI(
             api_key=api_key,
             base_url=config.base_url,
@@ -65,9 +78,32 @@ class ChatClient:
         if self.extra_body:
             request["extra_body"] = self.extra_body
         response = self.client.chat.completions.create(**request)
-        content = response.choices[0].message.content
-        if not content:
-            raise ValueError("model returned an empty response")
+        choices = getattr(response, "choices", None) or []
+        if not choices:
+            raise EmptyResponseError(
+                "model returned no choices; check that the configured model answered the request"
+            )
+        choice = choices[0]
+        finish_reason = getattr(choice, "finish_reason", None)
+        self.last_finish_reason = finish_reason
+        content = choice.message.content
+        if finish_reason == "length":
+            limit = (
+                f"max_tokens={effective_max_tokens}"
+                if effective_max_tokens is not None
+                else "the provider's default output limit (set max_tokens explicitly)"
+            )
+            if not content or not content.strip():
+                raise ResponseTruncatedError(
+                    "model returned an empty response because it hit the output-token limit "
+                    f"({limit}, finish_reason=length). Increase max_tokens for this model, "
+                    "especially if it uses hidden reasoning tokens."
+                )
+        if not content or not content.strip():
+            raise EmptyResponseError(
+                "model returned an empty response"
+                + (f" (finish_reason={finish_reason})" if finish_reason else "")
+            )
         return content.strip()
 
     def complete_parsed(
@@ -81,7 +117,9 @@ class ChatClient:
 
         Only :class:`ResponseParseError` triggers a retry with corrective feedback.
         Other exceptions from ``parse`` (for example content-quality rejections) are
-        raised immediately so callers can decide what to keep.
+        raised immediately so callers can decide what to keep. Provider errors from
+        :meth:`complete` (empty responses, token-limit truncation, transport errors) are
+        never retried here.
         """
 
         conversation = list(messages)
@@ -90,6 +128,14 @@ class ChatClient:
             try:
                 return parse(text)
             except ResponseParseError as exc:
+                if getattr(self, "last_finish_reason", None) == "length":
+                    # Retrying a reply cut off by the output limit just burns budget again.
+                    effective = max_tokens if max_tokens is not None else self.max_tokens
+                    limit = f"max_tokens={effective}" if effective is not None else "max_tokens"
+                    raise ResponseParseError(
+                        f"{exc} (finish_reason=length: the reply was cut off at {limit}; "
+                        "increase max_tokens for this model)"
+                    ) from exc
                 if attempt == self.max_parse_retries:
                     raise ResponseParseError(
                         f"invalid model response after {attempt + 1} attempts: {exc}"
@@ -106,4 +152,4 @@ class ChatClient:
         raise AssertionError("unreachable")
 
 
-__all__ = ["ChatClient", "ResponseParseError"]
+__all__ = ["ChatClient", "EmptyResponseError", "ResponseParseError", "ResponseTruncatedError"]

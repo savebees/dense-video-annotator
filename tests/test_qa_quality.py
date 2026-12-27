@@ -135,7 +135,11 @@ def test_refinement_is_bounded_by_max_parse_retries_and_can_return_fewer_items()
     assert len(chat.calls) == 3
     assert [example["question"] for example in document["examples"]] == [good["question"]]
     assert document["rejected"] == [
-        {"index": 1, "reason": "answer not supported by cited events: token F1 0.00 < 0.50"}
+        {
+            "index": 1,
+            "category": "weak_grounding",
+            "reason": "answer not supported by cited events: token F1 0.00 < 0.50",
+        }
     ]
 
 
@@ -210,3 +214,46 @@ def test_quality_report_flags_duplicates_in_an_assembled_document():
     doubled = dict(document, examples=[*document["examples"], dict(document["examples"][0])])
     report = qa_quality_report(doubled, record)
     assert report["duplicate_questions"] == [document["examples"][0]["qa_id"]]
+
+
+def test_quality_report_summarizes_rejected_items_by_reason():
+    from videocap.qa import rejection_category
+
+    record = _two_event_record()
+    good = _generated(question="What does the rabbit do after waking up?")
+    bad_answer = _generated(question="Where?", answer="Elephants juggle swords.")
+    template = _generated(question="What happens from 5000 ms to 8000 ms?")
+    duplicate = _generated(question="What does the rabbit do after waking up?")
+    unknown_event = _generated(question="Who?", event_ids=["missing_event"])
+    chat = _Client(
+        [_reply(good, bad_answer, template, duplicate, unknown_event)], max_parse_retries=0
+    )
+
+    document = generate_qa(record, _LLM(chat), count=1)
+    report = qa_quality_report(document, record)
+
+    assert report["rejected_total"] == 4
+    assert report["rejected_by_reason"] == {
+        "duplicate_question": 1,
+        "invalid_shape": 1,
+        "template_question": 1,
+        "weak_grounding": 1,
+    }
+    # Each category is stored explicitly, so reports do not have to re-parse free text.
+    assert [item["category"] for item in document["rejected"]] == [
+        "weak_grounding",
+        "template_question",
+        "duplicate_question",
+        "invalid_shape",
+    ]
+    assert rejection_category("some future wording") == "other"
+
+
+def test_quality_report_without_rejections_reports_zero_and_empty_breakdown():
+    record = _two_event_record()
+    document = generate_qa(
+        record, _LLM(_Client([_reply(_generated())], max_parse_retries=0)), count=1
+    )
+    report = qa_quality_report(document, record)
+    assert report["rejected_total"] == 0
+    assert report["rejected_by_reason"] == {}

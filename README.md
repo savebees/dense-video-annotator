@@ -156,6 +156,13 @@ uv run videocap run videos.jsonl \
 manifest `duration_ms` differs from the video stream duration by more than 500 ms. This catches
 hand-edited or stale manifests before spending API budget.
 
+If a manifest record carries `metadata.split` (for example from `--split-by-dir`), the
+annotation record includes the same `split`; pass `--split NAME` to tag an untagged manifest.
+When `qa` or `eval` is run without `--split`, they read the unique split carried by the input
+records (`unspecified` if none or mixed); `qa` refuses mixed splits unless `--split` is given.
+Video frames are extracted with `ffmpeg` and cached only for the video being processed, then
+released, so long batches do not accumulate frames in memory.
+
 `--resume` verifies that the manifest and config have not changed, skips videos already saved in
 `annotations.jsonl`, and retries the rest. Results are rewritten after every video. Events rejected
 by visual boundary review are recorded in `stages/<video_id>/rejected_events.jsonl` without
@@ -168,7 +175,10 @@ under `failures` in `summary.json` (and `summary["failures"]` from the API). Use
 decide whether to fix config or prompt issues or simply `--resume`.
 
 `max_parse_retries` (default `2`, set per model) controls how many times a response that fails
-format validation is sent back to the model together with the validation error.
+format validation is sent back to the model together with the validation error. A response cut
+off at the output limit (`finish_reason=length`) is reported with the effective `max_tokens`
+instead of being retried, and an empty reply reports its `finish_reason`, so a too-small budget
+for reasoning models is easy to diagnose.
 
 `max_tokens` (optional, per model) sets the completion length for every VLM or LLM request:
 window captions, boundary review, event captions, event proposals, global captions, and QA
@@ -238,6 +248,11 @@ per metric for multi-reference runs. The macro aggregates and Markdown compariso
 the five caption dimensions (`caption_f1_short` through `caption_f1_detailed`). JSON remains the
 lossless format with full provenance.
 
+`--tokenizer cjk_bigram` replaces the default per-character CJK tokenization with overlapping
+character bigrams (single-character runs stay unigrams; Latin words are unchanged), so word order
+affects lexical metrics. Reports record which tokenizer produced them, and the default stays
+`cjk_char` so earlier scores remain comparable.
+
 Build grounded QA examples from annotations:
 
 ```bash
@@ -274,11 +289,16 @@ uv run videocap qa annotations.jsonl --output qa.jsonl --output-root qa_runs --r
 
 Use `--max-batch-failures N` to stop after N consecutive failed videos while keeping finished
 results. Failures are written to `failures.jsonl` in the run directory and printed as a summary.
+A Ctrl-C during a video stops the batch gracefully and writes `"interrupted": true` to
+`summary.json` (plus an instruction to continue with `--resume`), keeping every completed video.
 
 To review every exported answer against its cited event captions with an LLM, pass
-`--review-config` with a separate model config and `--report`. Verdicts (`supported`,
-`unsupported`, `uncertain`) and reasons are stored under `reviews` per video in the report only;
-QA records are not modified. Reviews are checkpointed per video and reused on `--resume`.
+`--review-config` with a separate model config and `--report`. All pending answers of one video
+are sent in a single reviewer request; verdicts (`supported`, `unsupported`, `uncertain`) and
+reasons are stored under `reviews` per video in the report only, and `review_summary` at the top
+of the report gives verdict counts by video and by reviewer model. QA records are not modified.
+Verdicts are checkpointed per `qa_id` and reused on `--resume`. The quality report also lists
+`rejected_total` and `rejected_by_reason` so high drop rates are visible at a glance.
 
 Every QA example is validated against the source events (known event IDs and in-range evidence frames) before it is written.
 

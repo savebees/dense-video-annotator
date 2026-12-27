@@ -251,3 +251,60 @@ def test_qa_cli_resume_and_failure_summary(tmp_path, capsys, monkeypatch):
     assert chat.calls == calls_before_resume + 1
     with pytest.raises(ValueError, match="generated-questions"):
         cli.main([*common, "--generated-questions", "0"])
+
+
+def test_keyboard_interrupt_saves_summary_flag_and_completed_results(tmp_path):
+    records = [_record("a"), _record("b"), _record("c")]
+
+    class InterruptOnSecond(_Chat):
+        def __init__(self):
+            super().__init__(set())
+            self.calls_on = 0
+
+        def complete_parsed(self, messages, *, max_tokens, parse):
+            self.calls_on += 1
+            if self.calls_on == 2:
+                raise KeyboardInterrupt()
+            return super().complete_parsed(messages, max_tokens=max_tokens, parse=parse)
+
+    chat = InterruptOnSecond()
+    result = run_qa(
+        records,
+        output=tmp_path / "qa.jsonl",
+        generate_llm=_LLM(chat),
+        generated_questions=1,
+        output_root=tmp_path / "qa_runs",
+        run_id="interrupted",
+    )
+
+    assert result.summary["interrupted"] is True
+    assert result.summary["stopped_early"] is False
+    assert result.summary["succeeded"] == 1
+    assert result.summary["failed"] == 0
+    qa, failures = _read_outputs(result)
+    assert [doc["video_id"] for doc in qa] == ["a"]
+    assert failures == []
+    summary_disk = json.loads((result.run_dir / "summary.json").read_text())
+    assert summary_disk["interrupted"] is True
+
+
+def test_cli_qa_reports_how_to_continue_after_interrupt(capsys):
+    from types import SimpleNamespace
+
+    from videocap.cli import _format_qa_report
+
+    line = _format_qa_report(
+        SimpleNamespace(
+            run_dir="/tmp/qa_runs/r1",
+            summary={
+                "run_id": "r1",
+                "videos": 3,
+                "succeeded": 1,
+                "failed": 0,
+                "stopped_early": False,
+                "interrupted": True,
+            },
+        )
+    )
+    assert "interrupted" in line and "--run-id r1 --resume" in line
+    assert capsys.readouterr().err == ""

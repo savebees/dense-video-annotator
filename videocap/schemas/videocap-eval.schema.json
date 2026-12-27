@@ -8,6 +8,7 @@
     "schema_version": {"const": "videocap-eval/v0.1"},
     "split": {"type": "string", "minLength": 1},
     "thresholds": {"type": "object", "additionalProperties": {"type": "number"}},
+    "tokenizer": {"enum": ["cjk_char", "cjk_bigram"]},
     "videos": {"type": "integer", "minimum": 1},
     "accepted": {"type": "integer", "minimum": 0},
     "aggregate": {"type": "object", "additionalProperties": {"type": "number"}},

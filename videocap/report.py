@@ -128,6 +128,8 @@ def render_markdown(report: Mapping[str, Any]) -> str:
         "",
         f"Videos: {report['videos']} · schema `{report['schema_version']}`",
     ]
+    if report.get("tokenizer"):
+        lines[-1] += f" · tokenizer `{report['tokenizer']}`"
     if report["schema_version"] == "videocap-eval/v0.1":
         lines += [
             f"Accepted: {report['accepted']}/{report['videos']} "

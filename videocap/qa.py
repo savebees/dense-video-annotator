@@ -217,6 +217,26 @@ def _generated_items(text: str) -> list[Any]:
     return items
 
 
+_REJECTION_CATEGORIES = (
+    ("weak_grounding", "answer not supported by cited events"),
+    ("template_question", "duplicates the temporal template"),
+    ("duplicate_question", "repeats a question"),
+    ("invalid_shape", "must be"),
+)
+
+
+def rejection_category(reason: str) -> str:
+    """Map a free-text rejection reason to a stable summary category."""
+
+    lowered = reason.casefold()
+    for category, marker in _REJECTION_CATEGORIES:
+        if marker in lowered:
+            return category
+    if "unknown event" in lowered or "outside the referenced events" in lowered:
+        return "invalid_shape"
+    return "other"
+
+
 def _answer_f1(answer: str, events: list[Mapping[str, Any]]) -> float:
     """Token F1 between a generated answer and the captions of its cited events."""
 
@@ -297,16 +317,26 @@ def _filter_generated_qa(
         try:
             parsed = _parse_generated_item(item, index, events)
         except ResponseParseError as exc:
-            rejected.append({"index": index, "reason": str(exc)})
+            rejected.append({"index": index, "category": "invalid_shape", "reason": str(exc)})
             continue
         normalized_question = _normalized(parsed["question"])
         if normalized_question.startswith(_JA_QUESTION_PREFIX):
             rejected.append(
-                {"index": index, "reason": "generated question duplicates the temporal template"}
+                {
+                    "index": index,
+                    "category": "template_question",
+                    "reason": "generated question duplicates the temporal template",
+                }
             )
             continue
         if normalized_question in seen:
-            rejected.append({"index": index, "reason": "generated question repeats a question"})
+            rejected.append(
+                {
+                    "index": index,
+                    "category": "duplicate_question",
+                    "reason": "generated question repeats a question",
+                }
+            )
             continue
         cited = [events[event_id] for event_id in parsed["event_ids"]]
         grounded = _answer_f1(parsed["answer"], cited)
@@ -314,6 +344,7 @@ def _filter_generated_qa(
             rejected.append(
                 {
                     "index": index,
+                    "category": "weak_grounding",
                     "reason": (
                         f"answer not supported by cited events: token F1 {grounded:.2f} "
                         f"< {QA_ANSWER_F1_MIN:.2f}"
@@ -395,10 +426,17 @@ def qa_quality_report(document: Mapping[str, Any], record: Mapping[str, Any]) ->
             duplicates.append(qa_id)
         else:
             seen_questions[key] = qa_id
+    rejected = document.get("rejected", [])
+    rejected_by_reason: dict[str, int] = {}
+    for item in rejected:
+        category = str(item.get("category") or rejection_category(str(item.get("reason", ""))))
+        rejected_by_reason[category] = rejected_by_reason.get(category, 0) + 1
     return {
         "examples": len(document["examples"]),
         "answer_grounding_f1": scores,
         "duplicate_questions": duplicates,
+        "rejected_total": len(rejected),
+        "rejected_by_reason": dict(sorted(rejected_by_reason.items())),
     }
 
 
@@ -491,5 +529,6 @@ __all__ = [
     "generate_qa",
     "parse_generated_qa",
     "qa_quality_report",
+    "rejection_category",
     "validate_qa_provenance",
 ]

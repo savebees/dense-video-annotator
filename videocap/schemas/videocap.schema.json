@@ -14,6 +14,7 @@
     "schema_version": {"const": "videocap/v0.2"},
     "video_id": {"type": "string", "minLength": 1},
     "duration_ms": {"type": "integer", "minimum": 1},
+    "split": {"type": "string", "minLength": 1},
     "captions": {
       "type": "object",
       "required": ["short", "main_object", "background", "camera", "detailed"],

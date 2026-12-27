@@ -125,10 +125,25 @@ class VLM:
         self.chat = ChatClient(config)
         self.frame_height = config.frame_height
         self.max_tokens = config.max_tokens
+        # Frames are cached only for the video currently being processed: one batch uses a
+        # single VLM instance, and keeping every video's base64 frames would grow without
+        # bound. The key is (video_path, timestamp) for callers that still set it directly.
         self._frames: dict[tuple[str, int], str] = {}
+        self._active_video: str | None = None
+
+    def release_frames(self) -> None:
+        """Drop cached frames; called when a video finishes or fails."""
+
+        self._frames.clear()
+        self._active_video = None
 
     def _image(self, sample: VideoSample, timestamp_ms: int) -> str:
-        key = (str(sample.video_path), timestamp_ms)
+        current = str(sample.video_path)
+        active = getattr(self, "_active_video", None)
+        if active != current:
+            self._frames.clear()
+            self._active_video = current
+        key = (current, timestamp_ms)
         if key not in self._frames:
             # Container duration can extend a few milliseconds past the final decodable frame.
             seek_ms = min(timestamp_ms, max(0, sample.duration_ms - 100))

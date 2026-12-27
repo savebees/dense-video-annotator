@@ -156,6 +156,12 @@ uv run videocap run videos.jsonl \
 差超过 500 ms 时，在发起任何模型调用前直接失败，避免花掉 API 预算才发现 manifest 过期或手改
 错误。
 
+如果 manifest 记录带有 `metadata.split`（例如来自 `--split-by-dir`），标注记录会带上同一个
+`split`；给未带 split 的 manifest 加 `--split NAME` 可手动指定。`qa` 和 `eval` 未显式传
+`--split` 时会读取输入记录唯一的 split（没有或混合时为 `unspecified`）；`qa` 遇到混用
+split 的输入会要求显式传 `--split`。视频抽帧只缓存当前处理的视频，结束后立即释放，避免长
+批次累积内存。
+
 `--resume` 会校验 manifest 和 config 是否与上次一致，跳过已写入 `annotations.jsonl` 的视频，
 只重跑其余视频；每处理完一个视频就会刷新结果。被边界审查拒绝的事件会记入
 `stages/<video_id>/rejected_events.jsonl`，不会导致整条视频失败。
@@ -166,7 +172,8 @@ uv run videocap run videos.jsonl \
 （API 中为 `summary["failures"]`），便于判断要先修配置/prompt 还是直接 `--resume`。
 
 `max_parse_retries`（默认 `2`，按模型配置）控制格式校验失败时，将错误信息回传给模型并重试的
-次数。
+次数。回复在输出上限处被截断（`finish_reason=length`）时会报出实际 `max_tokens` 且不再盲目
+重试；空回复会带上 `finish_reason`，便于排查推理模型预算不足。
 
 `max_tokens`（可选，按模型配置）为该模型的每次 VLM/LLM 请求设置输出上限，覆盖窗口
 caption、边界审查、事件 caption、事件提案、全局 caption 和 QA 生成；未设置或为 `null`
@@ -231,6 +238,9 @@ uv run videocap eval annotations.jsonl \
 Markdown 在多参考时会列出每项指标的最佳参考。宏平均指标与 Markdown 对比表还会列出五维
 caption F1（`caption_f1_short` 到 `caption_f1_detailed`）。JSON 仍是保留完整信息的格式。
 
+`--tokenizer cjk_bigram` 会把默认的 CJK 按字分词改为重叠字符二元组（单字仍是单字，拉丁词不
+变），让词序影响词面指标；报告会记录所用 tokenizer，默认仍为 `cjk_char` 以保持历史分数可比。
+
 从标注生成有依据的 QA：
 
 ```bash
@@ -261,11 +271,14 @@ uv run videocap qa annotations.jsonl --output qa.jsonl --output-root qa_runs --r
 ```
 
 `--max-batch-failures N` 在连续失败 N 个视频后停止并保留已完成结果；失败项写入 run 目录的
-`failures.jsonl` 并在结束时打印汇总。
+`failures.jsonl` 并在结束时打印汇总。运行中按 Ctrl-C 会优雅停止，并在 `summary.json` 写入
+`"interrupted": true`（同时提示用 `--resume` 继续），已完成视频全部保留。
 
-加 `--review-config`（另一个模型配置）和 `--report` 后，LLM 会逐条复核答案是否得到其引用事件
-caption 的支持，判定为 `supported`、`unsupported` 或 `uncertain` 并给出理由。结果只写在报告
-每条视频的 `reviews` 下，不改动 QA 记录；复核结果按视频落在 run 目录中，`--resume` 时复用。
+加 `--review-config`（另一个模型配置）和 `--report` 后，LLM 会复核答案是否得到其引用事件
+caption 的支持。同一个视频的全部待复核题目会合并成一次请求；判定
+（`supported`/`unsupported`/`uncertain`）与理由只写在报告每条视频的 `reviews` 下，不改动 QA
+记录；报告顶层的 `review_summary` 给出按视频和按复核模型的计数。复核结果按 `qa_id` 落盘，
+`--resume` 时复用。质量报告还会列出 `rejected_total` 与 `rejected_by_reason`，便于发现高丢弃率。
 
 写入前，每条 QA 都会依据源事件校验 provenance：事件 ID 必须存在，证据帧必须落在引用事件内。
 
