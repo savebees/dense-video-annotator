@@ -30,7 +30,16 @@ default; it has no authentication, so do not expose it to untrusted networks.
   HTTP range support, a clickable event timeline that seeks the player, caption and event
   tabs, and a raw JSON view.
 - **QA** — the QA tab lazily builds deterministic template and multiple-choice questions from
-  the saved annotation when none exist yet; the "Generate" button does the whole run.
+  the saved annotation when none exist yet. The QA tab toolbar can also start an **LLM QA job**
+  for the whole run (`--config`-equivalent config is taken from the config JSON box; prompts stay
+  the same), with an optional **LLM review** pass when "Generate LLM QA + review" is used. The
+  question count is configurable per run. The tab shows the latest job status and the review
+  report totals, including `rejected_total` and verdict counts by model. QA is cached per run
+  under `_qa/<run_id>/<video_id>.json` with a `source_sha256` of the annotation record: other
+  runs and re-annotated videos never read a stale record.
+- **Live updates** — the page opens a Server-Sent Events stream (`/api/events`). When a run is
+  queued/running (or a job finishes) cards, the selected run and its stats update without a
+  manual refresh; a visible run whose job state changed is refreshed automatically.
 - **Export** — download the annotations as JSON or CSV.
 - **Failures** — a failed video shows its stage, error type and message; the failures block
   lists them for the whole run.
@@ -51,8 +60,12 @@ The browser talks to a small JSON API:
 | `GET` | `/api/runs/{run_id}` | Summary, annotations, failures, stage states, media URLs and `qa_ready`. |
 | `GET` | `/api/runs/{run_id}/media/{video_id}` | Source video bytes with HTTP `Range` support. |
 | `GET` | `/api/runs/{run_id}/export?format=json\|csv` | Download annotations. |
-| `POST` | `/api/runs/{run_id}/qa` | Build deterministic QA for every video in the run. |
-| `GET` | `/api/videos/{video_id}/qa` | Cached QA record for one video. |
+| `POST` | `/api/runs/{run_id}/qa` | Build deterministic QA for every video in the run (scope: `_qa/<run_id>`). |
+| `GET` | `/api/videos/{video_id}/qa?run_id=…` | Cached QA record for one video in that run; stale caches 404. |
+| `GET` | `/api/runs/{run_id}/qa-status` | Latest QA job, report availability and rejected totals. |
+| `GET` | `/api/runs/{run_id}/qa-report` | Saved `qa-report.json` including `review_summary`. |
+| `POST` | `/api/runs/{run_id}/qa-job` | Start a background LLM QA generation/review job (body: `config`, `generated_questions`, optional `review_config`, `include_choices`). |
+| `GET` | `/api/events` | Server-Sent Events (`event: update`) with run list, live job status and a heartbeat. |
 | `POST` | `/api/jobs` | Validate a manifest and start a background annotation run. |
 | `GET` | `/api/jobs/{job_id}` | Job status and progress. |
 | `POST` | `/api/jobs/resume` | Retry failed videos of a UI-created run. |

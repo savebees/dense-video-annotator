@@ -8,11 +8,13 @@ started from the CLI remain visible to the UI through :class:`RunBrowser`.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import threading
 import time
 import uuid
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -33,6 +35,14 @@ class Job:
     status: str = "queued"  # queued | running | done | failed | interrupted
     error: str | None = None
     created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+    operation: str = "annotate"  # annotate | qa
+    progress: dict[str, Any] = field(default_factory=dict)
+
+
+def _digest(document: Any) -> str:
+    return hashlib.sha256(
+        json.dumps(document, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+    ).hexdigest()
 
 
 def _load_json(path: Path) -> dict[str, Any] | None:
@@ -106,16 +116,21 @@ def _resolve_media(records: list[dict[str, Any]], base_dir: Path) -> list[dict[s
 class JobManager:
     """Starts annotation runs in background threads and reports progress."""
 
-    def __init__(self, runs_root: str | Path = "runs") -> None:
+    def __init__(
+        self, runs_root: str | Path = "runs", on_change: Callable[[], None] | None = None
+    ) -> None:
         self.runs_root = Path(runs_root).expanduser().resolve()
         self.runs_root.mkdir(parents=True, exist_ok=True)
         self._jobs: dict[str, Job] = {}
         self._lock = threading.RLock()
         self._threads: dict[str, threading.Thread] = {}
+        self._on_change = on_change
         self._load_existing()
 
     def _load_existing(self) -> None:
-        for ui_file in sorted(self.runs_root.glob("*/ui_job.json")):
+        for ui_file in sorted(self.runs_root.glob("*/ui*.json")):
+            if ui_file.name not in {"ui_job.json", "ui_qa_job.json"}:
+                continue
             data = _load_json(ui_file)
             if not data or not data.get("job_id") or not data.get("run_id"):
                 continue
@@ -126,26 +141,47 @@ class JobManager:
                 status=str(data.get("status", "interrupted")),
                 error=data.get("error"),
                 created_at=str(data.get("created_at", "")),
+                operation=str(data.get("operation", "annotate")),
             )
             if job.status in {"queued", "running"}:
                 job.status = "interrupted"
             self._jobs[job.job_id] = job
+
+    def _active_run_ids(self) -> set[str]:
+        """Runs with a queued or running background thread in this process."""
+
+        return {job.run_id for job in self._jobs.values() if job.status in {"queued", "running"}}
 
     def _summary(self, job: Job) -> dict[str, Any]:
         run_dir = self.runs_root / job.run_id
         return {
             "job_id": job.job_id,
             "run_id": job.run_id,
+            "operation": job.operation,
             "status": job.status,
             "error": job.error,
             "created_at": job.created_at,
-            "progress": _run_progress(run_dir),
+            "progress": {**_run_progress(run_dir), **job.progress},
         }
 
     def list_jobs(self) -> list[dict[str, Any]]:
         with self._lock:
             jobs = sorted(self._jobs.values(), key=lambda job: job.created_at, reverse=True)
             return [self._summary(job) for job in jobs]
+
+    def job_for_run(self, run_id: str) -> dict[str, Any] | None:
+        """Latest job in this process for ``run_id`` (used to inject live status)."""
+
+        with self._lock:
+            matching = [
+                job
+                for job in self._jobs.values()
+                if job.run_id == run_id and job.operation == "annotate"
+            ]
+            if not matching:
+                return None
+            latest = max(matching, key=lambda job: job.created_at)
+            return self._summary(latest)
 
     def create(
         self,
@@ -155,11 +191,21 @@ class JobManager:
         split: str | None = None,
         run_id: str | None = None,
         base_dir: str | Path | None = None,
+        resume: bool = False,
     ) -> dict[str, Any]:
-        """Validate inputs, snapshot the manifest and start the run."""
+        """Validate inputs, snapshot the manifest and start the run.
+
+        With ``resume=True`` the run directory already exists and the job is queued as a
+        retry of its failed videos; a run that is already queued or running is refused.
+        """
 
         config = Config.from_dict(config_document)
-        records = _resolve_media(_parse_manifest(manifest_bytes), Path(base_dir or ".").resolve())
+        if resume:
+            records = _parse_manifest(manifest_bytes)
+        else:
+            records = _resolve_media(
+                _parse_manifest(manifest_bytes), Path(base_dir or ".").resolve()
+            )
         resolved_id = run_id or (
             f"ui__{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}__{uuid.uuid4().hex[:6]}"
         )
@@ -169,8 +215,14 @@ class JobManager:
         snapshot = run_dir / "input_manifest.jsonl"
         job = Job(job_id=uuid.uuid4().hex[:12], run_id=resolved_id, manifest_path=snapshot)
         with self._lock:
-            if run_dir.exists():
+            if resolved_id in self._active_run_ids():
+                raise ValueError(
+                    f"run {resolved_id} already has a job in progress; wait for it to finish"
+                )
+            if not resume and run_dir.exists():
                 raise ValueError(f"run already exists: {resolved_id}")
+            if resume and not run_dir.is_dir():
+                raise ValueError(f"cannot resume: run does not exist: {resolved_id}")
         # The snapshot lives inside ui_staging/ until the worker creates the run directory;
         # run() requires run_dir not to exist yet.
         staging = self.runs_root / "_ui"
@@ -185,7 +237,7 @@ class JobManager:
             self._jobs[job.job_id] = job
             thread = threading.Thread(
                 target=self._execute,
-                args=(job, config, split),
+                args=(job, config, split, resume),
                 name=f"videocap-job-{job.job_id}",
                 daemon=True,
             )
@@ -193,7 +245,7 @@ class JobManager:
             thread.start()
             return self._summary(job)
 
-    def _execute(self, job: Job, config: Config, split: str | None) -> None:
+    def _execute(self, job: Job, config: Config, split: str | None, resume: bool = False) -> None:
         from videocap import api
 
         job.status = "running"
@@ -204,9 +256,15 @@ class JobManager:
                 output_root=self.runs_root,
                 run_id=job.run_id,
                 split=split,
+                resume=resume,
                 verify_durations=False,
             )
             summary = handle.summary
+            job.progress = {
+                "succeeded": summary.get("succeeded", 0),
+                "failed": summary.get("failed", 0),
+                "videos": summary.get("videos", 0),
+            }
             job.status = "done"
             if summary.get("failed"):
                 job.status = "done_with_failures"
@@ -219,19 +277,121 @@ class JobManager:
             job.status = "failed"
         self._persist(job)
 
+    def start_qa(
+        self,
+        *,
+        run_id: str,
+        qa_root: Path,
+        config_document: dict[str, Any] | None,
+        generated_questions: int,
+        review_config: dict[str, Any] | None,
+        include_choices: bool = True,
+    ) -> dict[str, Any]:
+        """Start an LLM QA generation/review job for an existing run in the background."""
+
+        with self._lock:
+            if run_id in self._active_run_ids():
+                raise ValueError(
+                    f"run {run_id} already has a job in progress; wait for it to finish"
+                )
+            run_dir = self.runs_root / run_id
+            if not run_dir.is_dir():
+                raise ValueError(f"run does not exist: {run_id}")
+            job = Job(
+                job_id=uuid.uuid4().hex[:12],
+                run_id=run_id,
+                manifest_path=run_dir / "annotations.jsonl",
+                status="queued",
+                operation="qa",
+            )
+            job.progress = {"stage": "queued"}
+            self._jobs[job.job_id] = job
+            self._persist(job)
+            thread = threading.Thread(
+                target=self._execute_qa,
+                args=(
+                    job,
+                    qa_root,
+                    config_document,
+                    generated_questions,
+                    review_config,
+                    include_choices,
+                ),
+                name=f"videocap-qa-{job.job_id}",
+                daemon=True,
+            )
+            self._threads[job.job_id] = thread
+            thread.start()
+            return self._summary(job)
+
+    def _execute_qa(
+        self,
+        job: Job,
+        qa_root: Path,
+        config_document: dict[str, Any] | None,
+        generated_questions: int,
+        review_config: dict[str, Any] | None,
+        include_choices: bool,
+    ) -> None:
+        from videocap import api
+
+        job.status = "running"
+        job.progress = {"stage": "running"}
+        run = self.runs_root / job.run_id
+        try:
+            config = Config.from_dict(config_document) if config_document else None
+            review_config_obj = Config.from_dict(review_config) if review_config else None
+            result = api.generate_qa(
+                run / "annotations.jsonl",
+                output=run / "qa.jsonl",
+                config=config,
+                report=run / "qa-report.json" if review_config_obj is not None else None,
+                include_choices=include_choices,
+                generated_questions=generated_questions,
+                output_root=qa_root,
+                run_id=f"run__{job.run_id}",
+                resume=True,
+                review_config=review_config_obj,
+            )
+            job.progress = {
+                "stage": "done",
+                "succeeded": result.summary["succeeded"],
+                "failed": result.summary["failed"],
+                "videos": result.summary["videos"],
+            }
+            job.status = "done"
+            if result.summary.get("failed"):
+                job.status = "done_with_failures"
+        except Exception as exc:
+            job.error = f"{type(exc).__name__}: {exc}"
+            job.status = "failed"
+        self._persist(job)
+
     def _persist(self, job: Job) -> None:
         payload = {
             "job_id": job.job_id,
             "run_id": job.run_id,
             "manifest_path": str(job.manifest_path),
+            "operation": job.operation,
             "status": job.status,
             "error": job.error,
             "created_at": job.created_at,
+            "progress": job.progress,
         }
+        name = "ui_qa_job.json" if job.operation == "qa" else "ui_job.json"
+        run_dir = self.runs_root / job.run_id
+        if job.operation == "annotate" and job.status == "queued" and not run_dir.is_dir():
+            # run() requires a brand-new run directory; the first successful persist happens
+            # once the pipeline has created it.
+            return
         try:
-            atomic_write_json(self.runs_root / job.run_id / "ui_job.json", payload)
+            atomic_write_json(run_dir / name, payload)
         except OSError:
             pass
+        if self._on_change is not None and (
+            job.operation != "annotate" or job.status != "queued" or run_dir.is_dir()
+        ):
+            self._on_change()
 
     def get(self, job_id: str) -> dict[str, Any]:
         with self._lock:
@@ -291,7 +451,10 @@ class RunBrowser:
             raise FileNotFoundError(run_id)
         return path
 
-    def list_runs(self) -> list[dict[str, Any]]:
+    def list_runs(self, job_status: Mapping[str, str] | None = None) -> list[dict[str, Any]]:
+        """List run directories; ``job_status`` maps run_id to a live job status."""
+
+        statuses = job_status or {}
         runs: list[dict[str, Any]] = []
         if not self.runs_root.is_dir():
             return runs
@@ -304,11 +467,21 @@ class RunBrowser:
             progress = _run_progress(run_dir)
             summary = _load_json(run_dir / "summary.json") or {}
             ui_job = _load_json(run_dir / "ui_job.json") or {}
+            stored_status = ui_job.get("status")
+            live = statuses.get(run_dir.name)
+            if live in {"queued", "running"} and not summary:
+                status = live
+            elif stored_status == "done_with_failures" and summary:
+                status = "done_with_failures"
+            elif summary:
+                status = "completed"
+            else:
+                status = "partial"
             runs.append(
                 {
                     "run_id": run_dir.name,
                     "created_at": (manifest or {}).get("created_at") or ui_job.get("created_at"),
-                    "status": "completed" if summary else "partial",
+                    "status": status,
                     "duration_sec": summary.get("duration_sec"),
                     **progress,
                 }
@@ -343,15 +516,22 @@ class RunBrowser:
         }
 
     def qa_ready(self, run_id: str, qa_dir: Path) -> list[str]:
-        """Video ids in ``run_id`` whose deterministic QA record is already saved."""
+        """Video ids in ``run_id`` with a run-scoped QA cache entry matching the record.
+
+        Entries are looked up under ``qa_dir/<run_id>/<video_id>.json`` and validated by
+        their saved source hash; stale or other-run entries do not count.
+        """
 
         ready: list[str] = []
         for record in self.run_detail(run_id)["annotations"]:
             video_id = str(record["video_id"])
-            if (
-                re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", video_id)
-                and (qa_dir / f"{video_id}.json").is_file()
-            ):
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", video_id):
+                continue
+            path = qa_dir / run_id / f"{video_id}.json"
+            data = _load_json(path)
+            if data is None:
+                continue
+            if data.get("source_sha256") == _digest(record):
                 ready.append(video_id)
         return ready
 

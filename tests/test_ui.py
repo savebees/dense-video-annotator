@@ -55,7 +55,7 @@ def _record(video_id="demo", caption="A rabbit hops."):
 
 def _make_run(root: Path, run_id="r1", *, annotations=None, failures=None, summary=None):
     run = root / run_id
-    (run / "stages").mkdir(parents=True)
+    (run / "stages").mkdir(parents=True, exist_ok=True)
     (run / "manifest.json").write_text(
         json.dumps(
             {
@@ -178,7 +178,9 @@ def test_job_runs_in_background_and_run_becomes_visible(tmp_path, monkeypatch):
     state = AppState(root)
     job_id_holder = {}
 
-    def fake_run_pipeline(manifest_path, config, output_root, run_id, split, verify_durations):
+    def fake_run_pipeline(
+        manifest_path, config, output_root, run_id, split, verify_durations, resume=False
+    ):
         from videocap.api import RunHandle
 
         run_dir = Path(output_root) / run_id
@@ -259,7 +261,7 @@ def test_qa_endpoint_builds_and_caches_template_questions(tmp_path):
     assert all(item["task"] != "temporal_grounding_choice" for item in qa[0]["examples"])
     status, _, body = _wsgi_call(app, "GET", "/api/runs/r1")
     assert json.loads(body)["qa_ready"] == ["demo"]
-    status, _, body = _wsgi_call(app, "GET", "/api/videos/demo/qa")
+    status, _, body = _wsgi_call(app, "GET", "/api/videos/demo/qa?run_id=r1")
     assert status == 200 and json.loads(body)["examples"]
     status, _, body = _wsgi_call(app, "POST", "/api/runs/r1/qa")
     assert len(json.loads(body)["qa"]) == 1  # only records present in the run

@@ -48,8 +48,9 @@ uv run videocap ui        # http://127.0.0.1:8765
 
 A local web workbench lists runs, starts new annotation jobs, shows live progress and
 failures, and lets you play each video beside its event timeline, captions and QA records.
-Jobs are ordinary run directories, so the CLI can resume or export them at any time. See
-[docs/ui.md](docs/ui.md) for the API and details.
+Jobs are ordinary run directories, so the CLI can resume or export them at any time. The QA tab
+can also start LLM question generation and LLM answer review jobs and shows the review report.
+See [docs/ui.md](docs/ui.md) for the API and details.
 
 ## 🧭 How it works
 

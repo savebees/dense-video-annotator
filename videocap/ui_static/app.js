@@ -1,6 +1,8 @@
 (() => {
   "use strict";
-  const state = { runs: [], selectedRun: null, detail: null, selectedVideo: null, activeTab: "events", qa: null, filter: "" };
+  const state = { runs: [], selectedRun: null, detail: null, selectedVideo: null, activeTab: "events", qa: null, filter: "", qaStatus: null, qaReport: null, qaJobPolling: false };
+  const STATUS_LABELS = { queued: "queued", running: "running", completed: "completed", done_with_failures: "partly failed", failed: "failed", interrupted: "interrupted", partial: "partial" };
+  const liveRefresh = { timer: null };
 
   const $ = (id) => document.getElementById(id);
   const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -22,11 +24,40 @@
     if (!sticky) setTimeout(() => el.classList.add("hidden"), 3200);
   }
 
-  async function loadRuns(keepSelection) {
+  function scheduleIfLive() {
+    const hasActive = state.runs.some((run) => run.job && ["queued", "running"].includes(run.job.status)) || state.runs.some((run) => ["queued", "running"].includes(run.status));
+    if (hasActive && !liveRefresh.timer) {
+      liveRefresh.timer = setInterval(async () => {
+        try { await loadRuns(true); } catch { /* transient */ }
+        if (!state.runs.some((run) => ["queued", "running"].includes(run.status) || (run.job && ["queued", "running"].includes(run.job.status)))) {
+          clearInterval(liveRefresh.timer); liveRefresh.timer = null;
+        }
+      }, 2500);
+    }
+  }
+
+  async function loadRuns(keepSelection, opts = {}) {
     const data = await api("/api/runs");
     state.runs = data.runs || [];
     renderRuns();
-    if (keepSelection && state.selectedRun) selectRun(state.selectedRun, { silent: true });
+    scheduleIfLive();
+    if (keepSelection && state.selectedRun) {
+      // Refresh the open run without resetting the selected video or active tab.
+      try {
+        state.detail = await api(`/api/runs/${encodeURIComponent(state.selectedRun)}`);
+        renderRunDetail();
+        if (!opts.skipVideo) renderVideo();
+      } catch { /* keep previous detail */ }
+    }
+  }
+
+  function connectEvents() {
+    if (!("EventSource" in window)) { setInterval(() => loadRuns(true), 5000); return; }
+    try {
+      const source = new EventSource("/api/events");
+      source.addEventListener("update", () => { loadRuns(true).catch(() => {}); });
+      source.onerror = () => { /* browser retries automatically */ };
+    } catch { setInterval(() => loadRuns(true), 5000); }
   }
 
   function renderRuns() {
@@ -37,10 +68,11 @@
       const done = (run.succeeded || 0) + (run.failed || 0);
       const live = run.job || {};
       const status = live.status || run.status;
+      const statusLabel = STATUS_LABELS[status] || status;
       const card = document.createElement("div");
       card.className = "card" + (run.run_id === state.selectedRun ? " selected" : "");
       card.innerHTML = `
-        <div class="row"><span class="runid" title="${esc(run.run_id)}">${esc(run.run_id)}</span><span class="badge ${esc(status)}">${esc(status)}</span></div>
+        <div class="row"><span class="runid" title="${esc(run.run_id)}">${esc(run.run_id)}</span><span class="badge ${esc(status)}" title="${esc(status)}">${esc(statusLabel)}</span></div>
         <div class="muted" style="margin-top:4px">${run.succeeded || 0}/${run.videos || 0} done${run.failed ? ` · ${run.failed} failed` : ""}${live.progress && live.progress.current_video ? ` · now: ${esc(live.progress.current_video)}` : ""}</div>
         <div class="bar"><i style="width:${Math.min(100, Math.round(done / total * 100))}%"></i></div>
         <div class="muted" style="margin-top:6px">${run.duration_sec != null ? `took ${fmtSec(run.duration_sec)} · ` : ""}${esc((run.created_at || "").slice(0, 19).replace("T", " "))}</div>`;
@@ -57,6 +89,11 @@
     try {
       const detail = await api(`/api/runs/${encodeURIComponent(runId)}`);
       state.detail = detail;
+      try {
+        state.qaStatus = await api(`/api/runs/${encodeURIComponent(runId)}/qa-status`);
+        await loadQaReport(runId);
+        if (state.qaStatus.job && ["queued", "running"].includes(state.qaStatus.job.status)) pollQaJob(runId, state.qaStatus.job.job_id);
+      } catch { state.qaStatus = null; state.qaReport = null; }
       renderRunDetail();
       if (!opts.silent) {
         const first = detail.annotations[0] || null;
@@ -155,22 +192,52 @@
     if (state.activeTab === "events") body.innerHTML = eventList || '<div class="empty">No events</div>';
     else if (state.activeTab === "captions") body.innerHTML = captions;
     else if (state.activeTab === "json") body.innerHTML = `<pre>${esc(JSON.stringify(record, null, 2))}</pre>`;
-    else body.innerHTML = await qaHtml();
+    else {
+      body.innerHTML = await qaHtml();
+      const gen = $("qa-generate"), rev = $("qa-review");
+      if (gen) gen.onclick = () => startQaJob(false);
+      if (rev) rev.onclick = () => startQaJob(true);
+    }
   }
 
   async function qaHtml() {
     if (state.qa) return state.qa;
+    const runId = encodeURIComponent(state.selectedRun);
+    const videoId = encodeURIComponent(state.selectedVideo);
     const ready = (state.detail.qa_ready || []).includes(state.selectedVideo);
     let qa;
     try {
-      if (ready) qa = (await api(`/api/videos/${encodeURIComponent(state.selectedVideo)}/qa`)).examples;
+      if (ready) qa = (await api(`/api/videos/${videoId}/qa?run_id=${runId}`)).examples;
       else {
         // Not generated yet: build on demand from the saved annotation (template + choice questions).
-        const generated = await api(`/api/runs/${encodeURIComponent(state.selectedRun)}/qa`, { method: "POST" });
-        state.detail.qa_ready = (await api(`/api/runs/${encodeURIComponent(state.selectedRun)}`)).qa_ready || [];
+        const generated = await api(`/api/runs/${runId}/qa`, { method: "POST" });
+        state.detail.qa_ready = (await api(`/api/runs/${runId}`)).qa_ready || [];
         qa = generated.qa.find((d) => d.video_id === state.selectedVideo).examples;
       }
     } catch (error) { return `<div class="empty">QA unavailable: ${esc(error.message)}</div>`; }
+    const status = state.qaStatus || {};
+    const job = status.job;
+    const running = job && ["queued", "running"].includes(job.status);
+    const jobLine = job ? `<div class="qa-summary">Last QA job: <b>${esc(job.status)}</b>${job.error ? ` — ${esc(job.error)}` : ""}</div>` : "";
+    let jobProgress = "";
+    if (job && job.progress) {
+      const p = job.progress;
+      jobProgress = p.videos ? ` · ${p.succeeded || 0}/${p.videos} videos` : "";
+    }
+    const report = state.qaReport;
+    let reportHtml = "";
+    if (report) {
+      const entries = report.videos || [];
+      const rejected = entries.reduce((sum, v) => sum + (v.rejected_total || 0), 0);
+      const summary = report.review_summary && report.review_summary.by_model ? Object.entries(report.review_summary.by_model).map(([model, counts]) => `${esc(model)}: ${counts.supported} supported, ${counts.unsupported} unsupported, ${counts.uncertain} uncertain`).join(" · ") : "";
+      reportHtml = `<div class="qa-summary">Report: ${entries.length} videos · rejected items ${rejected}${summary ? ` · LLM review — ${summary}` : ""}</div>`;
+    }
+    const toolbar = `<div class="qa-toolbar">
+      <label class="hint">Questions per video <input id="qa-count" type="number" min="1" max="20" value="4" style="width:64px;margin:0 4px"></label>
+      <button id="qa-generate" class="ghost small" ${running ? "disabled" : ""}>Generate LLM QA${running ? ` (${esc(job.status)}${jobProgress})` : ""}</button>
+      <button id="qa-review" class="ghost small" ${running ? "disabled" : ""}>Generate LLM QA + review</button>
+      ${jobLine}${reportHtml}
+    </div>`;
     state.qa = qa.map((qa, index) => `
       <div class="qa">
         <span class="task">${esc(qa.task)}</span>
@@ -179,7 +246,22 @@
         ${qa.choices ? `<ol class="choices">${qa.choices.map((c) => `<li>${esc(c)}</li>`).join("")}</ol>` : ""}
         <div class="prov">events: ${esc((qa.provenance.event_ids || []).join(", "))} · frames: ${esc((qa.provenance.evidence_frames_ms || []).join(", ") || "—")}</div>
       </div>`).join("");
-    return state.qa;
+    return toolbar + state.qa;
+  }
+
+  async function startQaJob(withReview) {
+    if (!state.selectedRun) return;
+    const msg = $("new-run-msg");
+    let config;
+    try { config = JSON.parse($("config").value); } catch (error) { toast(`Config is not valid JSON: ${error.message}`); return; }
+    const count = Math.max(1, parseInt($("qa-count")?.value || "4", 10) || 4);
+    try {
+      const job = await api(`/api/runs/${encodeURIComponent(state.selectedRun)}/qa-job`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ config, generated_questions: count, review_config: withReview ? config : null }) });
+      toast(`QA job started (${job.status})`);
+      state.qaStatus = { job };
+      renderVideo();
+      pollQaJob(state.selectedRun, job.job_id);
+    } catch (error) { toast(error.message); }
   }
 
   async function startRun() {
@@ -207,10 +289,42 @@
       await new Promise((resolve) => setTimeout(resolve, 1000));
       let job;
       try { job = await api(`/api/jobs/${encodeURIComponent(jobId)}`); } catch { return; }
-      await loadRuns();
-      if (state.selectedRun === job.run_id) { await selectRun(job.run_id, { silent: true }); renderVideo(); }
-      if (job.status !== "queued" && job.status !== "running") { toast(`Run ${job.run_id}: ${job.status}${job.error ? ` (${job.error})` : ""}`); await loadRuns(); return; }
+      await loadRuns(true, { skipVideo: true });
+      if (state.selectedRun === job.run_id) { await selectRun(job.run_id, { silent: true }); }
+      if (job.status !== "queued" && job.status !== "running") {
+        const label = STATUS_LABELS[job.status] || job.status;
+        toast(`Run ${job.run_id}: ${label}${job.error ? ` (${job.error})` : ""}`);
+        await loadRuns(true, { skipVideo: true });
+        return;
+      }
     }
+  }
+
+  async function pollQaJob(runId, jobId) {
+    if (state.qaJobPolling) return;
+    state.qaJobPolling = true;
+    try {
+      for (let i = 0; i < 2400; i++) {
+        let status;
+        try { status = await api(`/api/runs/${encodeURIComponent(runId)}/qa-status`); } catch { break; }
+        state.qaStatus = status;
+        if (state.selectedRun === runId && state.activeTab === "qa") renderVideo();
+        if (!status.job || !["queued", "running"].includes(status.job.status)) {
+          if (status.job && status.job.status !== "done" && status.job.status !== "done_with_failures") toast(`QA: ${status.job.error || status.job.status}`);
+          else toast("QA generation finished");
+          state.qa = null; // reload QA records from the server
+          await loadQaReport(runId);
+          if (state.selectedRun === runId && state.activeTab === "qa") renderVideo();
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+      }
+    } finally { state.qaJobPolling = false; }
+  }
+
+  async function loadQaReport(runId) {
+    try { state.qaReport = await api(`/api/runs/${encodeURIComponent(runId)}/qa-report`); }
+    catch { state.qaReport = null; }
   }
 
   async function checkConfig() {
@@ -259,6 +373,7 @@
       catch (error) { toast(error.message); }
     };
     await loadRuns();
+    connectEvents();
   }
   document.addEventListener("DOMContentLoaded", init);
 })();

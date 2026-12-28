@@ -8,6 +8,7 @@
     "schema_version": {"const": "videocap-qa/v0.1"},
     "video_id": {"type": "string", "minLength": 1},
     "split": {"type": "string", "minLength": 1},
+    "source_sha256": {"type": "string", "minLength": 64, "maxLength": 64},
     "examples": {
       "type": "array",
       "minItems": 6,
