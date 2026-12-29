@@ -13,10 +13,12 @@ import hashlib
 import io
 import json
 import mimetypes
+import os
 import re
+import secrets
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from functools import partial
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -26,12 +28,14 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from videocap.config import Config
 from videocap.io import atomic_write_json
-from videocap.jobs import JobManager, RunBrowser
+from videocap.jobs import JobManager, RevisionConflict, RunBrowser
 from videocap.qa import build_qa_record
 from videocap.schema import validate_qa_record
 
 STATIC_DIR = Path(__file__).parent / "ui_static"
 _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+_MAX_BODY_BYTES = 5 * 1024 * 1024
+_LOCAL_HOSTS = {"127.0.0.1", "localhost", "[::1]", "::1"}
 
 
 def _digest(document: Any) -> str:
@@ -102,6 +106,10 @@ class AppState:
         self.runs_root = Path(runs_root).expanduser().resolve()
         self.qa_root = Path(qa_root).expanduser().resolve() if qa_root else self.runs_root / "_qa"
         self.config_path = Path(config_path).expanduser().resolve() if config_path else None
+        # Empty token means local-only mode: only loopback Host headers and no cross-origin
+        # requests are accepted. A token enables authenticated access (e.g. --host 0.0.0.0).
+        self.access_token: str = os.environ.get("VIDEOCAP_UI_TOKEN", "")
+        self.allowed_hosts: set[str] = set()
         self._subscribe_lock = threading.Lock()
         self._subscribers: list[threading.Event] = []
         self.jobs = JobManager(self.runs_root, on_change=self.notify)
@@ -155,7 +163,12 @@ def _runs_snapshot(state: AppState) -> dict[str, Any]:
 
 
 def _read_body(environ: Mapping[str, Any]) -> Any:
-    length = int(environ.get("CONTENT_LENGTH") or 0)
+    try:
+        length = int(environ.get("CONTENT_LENGTH") or 0)
+    except ValueError as exc:
+        raise ValueError("invalid Content-Length") from exc
+    if length < 0 or length > _MAX_BODY_BYTES:
+        raise ValueError(f"request body too large (limit {_MAX_BODY_BYTES} bytes)")
     raw = environ["wsgi.input"].read(length) if length else b""
     try:
         return json.loads(raw.decode("utf-8")) if raw else {}
@@ -163,11 +176,75 @@ def _read_body(environ: Mapping[str, Any]) -> Any:
         raise ValueError(f"invalid JSON body: {exc}") from exc
 
 
+def _host_without_port(header: str) -> str:
+    value = (header or "").strip().lower()
+    if value.startswith("["):  # IPv6 literal
+        return value.split("]", 1)[0] + "]"
+    return value.split(":", 1)[0]
+
+
+def _request_token(environ: Mapping[str, Any], query: Mapping[str, list[str]]) -> str:
+    header = environ.get("HTTP_X_VIDEOCAP_TOKEN")
+    if header:
+        return str(header)
+    supplied = query.get("token")
+    if supplied:
+        return supplied[0]
+    authorization = str(environ.get("HTTP_AUTHORIZATION", ""))
+    if authorization.lower().startswith("bearer "):
+        return authorization[7:].strip()
+    return ""
+
+
+def _security_check(
+    state: AppState, environ: Mapping[str, Any], path: str, query: Mapping[str, list[str]]
+) -> tuple[int, str] | None:
+    """Return (status, message) when a request must be rejected."""
+
+    host = (environ.get("HTTP_HOST") or "").strip().lower()
+    host_name = _host_without_port(host)
+    allowed = state.allowed_hosts or _LOCAL_HOSTS
+    if host and host_name not in allowed and host not in state.allowed_hosts:
+        return 403, f"host {host!r} is not allowed"
+    if state.access_token:
+        supplied = _request_token(environ, query)
+        if not secrets.compare_digest(supplied.encode("utf-8"), state.access_token.encode("utf-8")):
+            return 401, "missing or invalid access token"
+    origin = environ.get("HTTP_ORIGIN") or ""
+    if origin == "null":
+        return 403, "opaque-origin requests are not allowed"
+    if origin:
+        origin_host = urlparse(str(origin)).hostname or ""
+        origin_host = (
+            f"[{origin_host}]"
+            if ":" in origin_host and not origin_host.startswith("[")
+            else origin_host
+        )
+        if (
+            origin_host != host_name
+            and origin_host not in allowed
+            and origin_host not in _LOCAL_HOSTS
+        ):
+            return 403, f"cross-origin request from {origin!r} is not allowed"
+        if origin_host == host_name and host_name not in allowed and host_name not in _LOCAL_HOSTS:
+            return 403, f"host {host_name!r} is not allowed"
+    try:
+        length = int(environ.get("CONTENT_LENGTH") or 0)
+    except ValueError:
+        return 400, "invalid Content-Length"
+    if length > _MAX_BODY_BYTES:
+        return 413, "request body too large"
+    return None
+
+
 def _make_wsgi(state: AppState) -> Callable[..., Any]:
     def app(environ: Mapping[str, Any], start_response: Callable[..., Any]) -> list[bytes]:
         method = environ.get("REQUEST_METHOD", "GET").upper()
         path = urlparse(environ.get("PATH_INFO", "/")).path
         query = parse_qs(environ.get("QUERY_STRING", ""))
+        rejection = _security_check(state, environ, path, query)
+        if rejection is not None:
+            return _json_response(start_response, rejection[0], _error(rejection[1], rejection[0]))
 
         def respond(status: int, payload: Any) -> list[bytes]:
             return _json_response(start_response, status, payload)
@@ -347,8 +424,17 @@ def _make_wsgi(state: AppState) -> Callable[..., Any]:
                 split = pure.get("split")
                 if isinstance(split, str) and split:
                     candidate["split"] = split
+                expected = body.get("expected_revision")
+                if expected is not None and (
+                    isinstance(expected, bool) or not isinstance(expected, int) or expected < 0
+                ):
+                    return respond(400, _error("expected_revision must be a non-negative integer"))
                 try:
-                    saved = state.browser.save_revision(run_id, candidate)
+                    saved = state.browser.save_revision(
+                        run_id, candidate, expected_revision=expected
+                    )
+                except RevisionConflict as exc:
+                    return respond(409, _error(str(exc), 409))
                 except Exception as exc:
                     return respond(400, _error(f"{type(exc).__name__}: {exc}"))
                 state.notify()
@@ -657,8 +743,18 @@ def make_server(
     runs_root: str | Path = "runs",
     qa_root: str | Path | None = None,
     config_path: str | Path | None = None,
+    access_token: str | None = None,
+    allowed_hosts: Sequence[str] | None = None,
 ) -> ThreadingHTTPServer:
     state = AppState(runs_root, qa_root, config_path=config_path)
+    if host not in _LOCAL_HOSTS and not access_token and not state.access_token:
+        raise ValueError(
+            "non-loopback bind requires an access token (use --token or VIDEOCAP_UI_TOKEN)"
+        )
+    if access_token is not None:
+        state.access_token = access_token
+    if allowed_hosts:
+        state.allowed_hosts = {host.strip().lower() for host in allowed_hosts if host.strip()}
     app = _make_wsgi(state)
     server = ThreadingHTTPServer((host, port), partial(_Handler, app))  # type: ignore[arg-type]
     server.state = state  # type: ignore[attr-defined]
@@ -679,11 +775,28 @@ class _Handler(BaseHTTPRequestHandler):
         self._dispatch()
 
     def _serve_events(self) -> None:
+        state: AppState = self.server.state  # type: ignore[attr-defined]
+        parsed = urlparse(self.path)
+        environ = {
+            "REQUEST_METHOD": "GET",
+            "HTTP_HOST": self.headers.get("Host", ""),
+            "HTTP_ORIGIN": self.headers.get("Origin", ""),
+            "HTTP_AUTHORIZATION": self.headers.get("Authorization", ""),
+            "HTTP_X_VIDEOCAP_TOKEN": self.headers.get("X-VideoCap-Token", ""),
+        }
+        rejection = _security_check(state, environ, parsed.path, parse_qs(parsed.query))
+        if rejection is not None:
+            body = json.dumps(_error(rejection[1], rejection[0])).encode("utf-8")
+            self.send_response(rejection[0])
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
         self.end_headers()
-        state: AppState = self.server.state  # type: ignore[attr-defined]
         last = None
         last_send = time.monotonic()
         deadline = last_send + 300
@@ -728,6 +841,10 @@ class _Handler(BaseHTTPRequestHandler):
             "wsgi.input": self.rfile,
             "SERVER_NAME": self.server.server_address[0],
             "SERVER_PORT": str(self.server.server_address[1]),
+            "HTTP_HOST": self.headers.get("Host", ""),
+            "HTTP_ORIGIN": self.headers.get("Origin", ""),
+            "HTTP_AUTHORIZATION": self.headers.get("Authorization", ""),
+            "HTTP_X_VIDEOCAP_TOKEN": self.headers.get("X-VideoCap-Token", ""),
         }
 
         def start_response(status: str, headers: list[tuple[str, str]]) -> None:
@@ -758,8 +875,17 @@ def serve(
     runs_root: str | Path = "runs",
     open_browser: bool = False,
     config_path: str | Path | None = None,
+    access_token: str | None = None,
+    allowed_hosts: Sequence[str] | None = None,
 ) -> None:
-    server = make_server(host, port, runs_root=runs_root, config_path=config_path)
+    server = make_server(
+        host,
+        port,
+        runs_root=runs_root,
+        config_path=config_path,
+        access_token=access_token,
+        allowed_hosts=allowed_hosts,
+    )
     url_host = "127.0.0.1" if host in {"0.0.0.0", ""} else host
     url = f"http://{url_host}:{server.server_address[1]}"
     print(f"VideoCap UI running at {url} (press Ctrl+C to stop)", flush=True)

@@ -7,14 +7,21 @@ from videocap.ui import AppState, _make_wsgi
 
 
 def _wsgi_call(app, method, path, body=None, headers=None):
+    headers = headers or {}
     environ = {
         "REQUEST_METHOD": method,
         "PATH_INFO": path.split("?", 1)[0],
         "QUERY_STRING": path.split("?", 1)[1] if "?" in path else "",
         "CONTENT_LENGTH": "0",
         "wsgi.input": __import__("io").BytesIO(),
-        "HTTP_RANGE": (headers or {}).get("Range"),
+        "HTTP_RANGE": headers.get("Range"),
+        "HTTP_HOST": headers.get("Host", "127.0.0.1:8765"),
+        "HTTP_ORIGIN": headers.get("Origin"),
+        "HTTP_X_VIDEOCAP_TOKEN": headers.get("X-VideoCap-Token", ""),
+        "HTTP_AUTHORIZATION": headers.get("Authorization", ""),
     }
+    if headers.get("Host") is None:
+        environ["HTTP_HOST"] = "127.0.0.1:8765"
     if body is not None:
         raw = json.dumps(body).encode()
         environ["CONTENT_LENGTH"] = str(len(raw))
@@ -26,10 +33,7 @@ def _wsgi_call(app, method, path, body=None, headers=None):
         captured["status"] = int(status.split()[0])
         captured["headers"] = dict(response_headers)
 
-    def app_call():
-        chunks.extend(app(environ, start_response))
-
-    app_call()
+    chunks.extend(app(environ, start_response))
     return captured["status"], captured["headers"], b"".join(chunks)
 
 

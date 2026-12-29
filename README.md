@@ -48,6 +48,8 @@ uv run videocap ui        # http://127.0.0.1:8765
 
 A local web workbench lists runs, starts new annotation jobs, shows live progress and
 failures, and lets you play each video beside its event timeline, captions and QA records.
+By default it accepts loopback requests only; pass `--token` (or `VIDEOCAP_UI_TOKEN`) to serve
+on other interfaces and `--allowed-host` for extra hostnames.
 Jobs are ordinary run directories, so the CLI can resume or export them at any time. The QA tab
 can also start LLM question generation and LLM answer review jobs and shows the review report.
 Jobs can be cancelled and resumed, and captions or event boundaries can be revised in place

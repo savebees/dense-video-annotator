@@ -10,8 +10,21 @@ uv run videocap ui
 ```
 
 Options: `--host` (default `127.0.0.1`), `--port` (default `8765`), `--runs-root` (default
-`runs`) and `--open` to launch the default browser. The interface binds to localhost only by
-default; it has no authentication, so do not expose it to untrusted networks.
+`runs`), `--config`, `--token`, `--allowed-host` and `--open` to launch the default browser.
+
+### Security model
+
+- **Local mode (default)** — only requests whose `Host` names a loopback address
+  (`127.0.0.1`, `localhost`, `::1`) are accepted, and browser `Origin` headers must match or be
+  loopback; cross-origin and opaque-origin (`null`) requests get 403. Request bodies are capped at
+  5 MB (413 otherwise).
+- **Shared mode** — set `--token TOKEN` or environment `VIDEOCAP_UI_TOKEN`; every API call (and
+  the SSE stream) must then present it via `X-VideoCap-Token: TOKEN`, `Authorization: Bearer
+  TOKEN`, or `?token=TOKEN`. The browser remembers a `?token=` from the URL in session storage
+  and attaches it automatically. Binding a non-loopback host without a token is refused at
+  startup; add `--allowed-host NAME` for each extra hostname you serve behind.
+- There is still no per-user identity or fine-grained ACL; do not treat the token as strong
+  multi-tenant auth.
 
 ## What you can do
 
@@ -64,6 +77,20 @@ job status becomes `cancelled`. The run stays resumable: **Continue interrupted 
 failed videos** restarts the same run through `--resume`. Restarting the UI server marks
 unfinished jobs as `interrupted`; their runs remain resumable.
 
+### Concurrency and cancellation depth
+
+- Cancellation is checked between videos in `runner`, between QA videos in `qa_runner`, between
+  pipeline stages and between windows/events in `VideoCap` (`should_stop`). A call already in
+  flight finishes before the interrupt takes effect; the in-flight video is not recorded as a
+  failure. Interrupt state is written to `summary.json` (`interrupted: true`) and
+  `progress.json` (`phase: cancelled`).
+- Run-directory mutations take an advisory cross-process file lock (`runs/.locks/<run_id>.lock`,
+  `fcntl.flock` on POSIX). The UI job guard additionally refuses a second queued/running job for
+  the same run in-process; starting a job for a run held by another process fails fast.
+  Human revisions are serialized by the same lock and support `expected_revision` (HTTP 409 on
+  stale base). The in-memory job table keeps the most recent 200 finished jobs; older metadata
+  stays on disk in each run directory.
+
 ### QA job reports and configuration
 
 LLM QA jobs keep reports apart from deterministic QA: every reviewed run writes
@@ -82,8 +109,10 @@ The video editor (**Edit captions / events**) saves a revision through
 `PUT /api/runs/{run_id}/videos/{video_id}/revisions` with `captions` and `events`. Revisions
 append to `revisions.jsonl` with a revision number and the SHA-256 of the original annotation;
 `annotations.jsonl` is never changed. `GET /api/runs/{run_id}` returns both the effective
-(revised) records and `annotations_original`, exports and QA use the effective records, and the
-UI marks revised videos with a revision tag. History: `GET /api/runs/{run_id}/revisions`.
+(revised) records and `annotations_original`; exports, deterministic QA cache and LLM QA jobs
+(`qa_input__<job_id>.jsonl` snapshot) use the effective records, as does the QA cache
+fingerprint, so revising a caption invalidates the old deterministic QA. The UI marks revised
+videos with a revision tag. History: `GET /api/runs/{run_id}/revisions`.
 
 The browser talks to a small JSON API:
 

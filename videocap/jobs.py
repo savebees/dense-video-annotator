@@ -8,11 +8,14 @@ started from the CLI remain visible to the UI through :class:`RunBrowser`.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import hashlib
 import json
 import re
 import threading
 import time
+import time as _time
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -113,6 +116,38 @@ def _resolve_media(records: list[dict[str, Any]], base_dir: Path) -> list[dict[s
     return resolved
 
 
+@contextlib.contextmanager
+def _run_lock(run_dir: Path, *, timeout: float = 5.0):
+    """Cross-process advisory lock on a run directory (non-blocking retry loop)."""
+
+    if fcntl is None:
+        yield
+        return
+    lock_path = run_dir.parent / ".locks" / f"{run_dir.name}.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = lock_path.open("a+")
+    deadline = _time.monotonic() + timeout
+    try:
+        while True:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if _time.monotonic() >= deadline:
+                    raise TimeoutError(f"run {run_dir.name} is locked by another process") from None
+                _time.sleep(0.05)
+        yield
+    finally:
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        finally:
+            handle.close()
+
+
+class RevisionConflict(ValueError):
+    """The revision base changed while an edit was in flight."""
+
+
 class JobManager:
     """Starts annotation runs in background threads and reports progress."""
 
@@ -130,6 +165,7 @@ class JobManager:
         self._on_change = on_change
         self._api = api
         self._cancel_events: dict[str, threading.Event] = {}
+        self.max_finished_jobs = 200
         self._load_existing()
 
     def _existing_run_ids(self) -> set[str]:
@@ -139,6 +175,24 @@ class JobManager:
             if job.operation == "annotate"
             and (self.runs_root / job.run_id / "manifest.json").is_file()
         }
+
+    @staticmethod
+    def _effective_annotations(
+        run_dir: Path,
+    ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+        """Annotations with saved human revisions applied (same semantics as RunBrowser)."""
+
+        annotations = _read_jsonl(run_dir / "annotations.jsonl")
+        revisions: dict[str, dict[str, Any]] = {}
+        for revision in _read_jsonl(run_dir / "revisions.jsonl"):
+            video_id = revision.get("video_id")
+            if isinstance(video_id, str) and video_id:
+                revisions[video_id] = revision
+        effective = []
+        for record in annotations:
+            revision = revisions.get(str(record.get("video_id")))
+            effective.append(revision["record"] if revision is not None else record)
+        return effective, revisions
 
     def _api_module(self) -> Any:
         if self._api is not None:
@@ -166,6 +220,18 @@ class JobManager:
             if job.status in {"queued", "running"}:
                 job.status = "interrupted"
             self._jobs[job.job_id] = job
+
+    def _prune_finished(self) -> None:
+        """Keep memory bounded: drop the oldest finished job objects beyond the cap."""
+
+        finished = [job for job in self._jobs.values() if job.status not in {"queued", "running"}]
+        excess = len(finished) - self.max_finished_jobs
+        if excess <= 0:
+            return
+        finished.sort(key=lambda job: job.created_at)
+        for job in finished[:excess]:
+            self._jobs.pop(job.job_id, None)
+            self._threads.pop(job.job_id, None)
 
     def _active_run_ids(self) -> set[str]:
         """Runs with a queued or running background thread in this process."""
@@ -261,6 +327,18 @@ class JobManager:
                 raise ValueError(f"run already exists: {resolved_id}")
             if resume and not run_dir.is_dir():
                 raise ValueError(f"cannot resume: run does not exist: {resolved_id}")
+            if resume and fcntl is not None:
+                # Cross-process guard: fail fast when another process holds the run lock.
+                lock_probe = self.runs_root / ".locks" / f"{resolved_id}.lock"
+                if lock_probe.exists():
+                    with lock_probe.open("a+") as probe:
+                        try:
+                            fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            fcntl.flock(probe.fileno(), fcntl.LOCK_UN)
+                        except BlockingIOError as exc:
+                            raise ValueError(
+                                f"run {resolved_id} is already being processed by another process"
+                            ) from exc
         # The snapshot lives inside ui_staging/ until the worker creates the run directory;
         # run() requires run_dir not to exist yet.
         staging = self.runs_root / "_ui"
@@ -287,6 +365,18 @@ class JobManager:
             return self._summary(job)
 
     def _execute(self, job: Job, config: Config, split: str | None, resume: bool = False) -> None:
+        try:
+            with _run_lock(self.runs_root / job.run_id):
+                self._execute_locked(job, config, split, resume)
+        except Exception as exc:
+            job.error = f"{type(exc).__name__}: {exc}"
+            job.status = "failed"
+            self._cancel_events.pop(job.job_id, None)
+            self._persist(job)
+
+    def _execute_locked(
+        self, job: Job, config: Config, split: str | None, resume: bool = False
+    ) -> None:
         api = self._api_module()
         cancel = self._cancel_events.get(job.job_id)
         if cancel is not None and cancel.is_set():
@@ -415,8 +505,13 @@ class JobManager:
             report_path = report_dir / f"qa-report__{review_token}__g{generated_questions}.json"
             # Keep the latest QA job pointer for the UI; older reports stay for auditing.
             qa_run_dir = Path(qa_root) / f"run__{job.run_id}__{job.job_id[:8]}"
+            effective_records, _revs = self._effective_annotations(run)
+            qa_input = run / f"qa_input__{job.job_id}.jsonl"
+            from videocap.io import atomic_write_jsonl as _awj
+
+            _awj(qa_input, effective_records)
             result = api.generate_qa(
-                run / "annotations.jsonl",
+                qa_input,
                 output=run / "qa.jsonl",
                 config=config,
                 report=report_path if review_config_obj is not None else None,
@@ -504,6 +599,8 @@ class JobManager:
             atomic_write_json(run_dir / name, payload)
         except OSError:
             pass
+        if job.status not in {"queued", "running"}:
+            self._prune_finished()
         if self._on_change is not None and (
             job.operation != "annotate" or job.status != "queued" or run_dir.is_dir()
         ):
@@ -640,7 +737,8 @@ class RunBrowser:
         """
 
         ready: list[str] = []
-        for record in self.run_detail(run_id)["annotations"]:
+        effective, _revisions = self.effective_annotations(run_id)
+        for record in effective:
             video_id = str(record["video_id"])
             if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", video_id):
                 continue
@@ -663,13 +761,29 @@ class RunBrowser:
                 revisions[video_id] = revision
         return revisions
 
-    def save_revision(self, run_id: str, record: Mapping[str, Any]) -> dict[str, Any]:
-        """Append an immutable revision lineage entry; original annotations stay untouched."""
+    def save_revision(
+        self,
+        run_id: str,
+        record: Mapping[str, Any],
+        *,
+        expected_revision: int | None = None,
+    ) -> dict[str, Any]:
+        """Append an immutable revision lineage entry; original annotations stay untouched.
 
+        ``expected_revision`` (optimistic concurrency): when provided it must equal the
+        current revision count for the video, otherwise a conflict error is raised.
+        """
+
+        run_dir = self._dir(run_id)
+        with _run_lock(run_dir):
+            return self._save_revision_locked(run_dir, run_id, record, expected_revision)
+
+    def _save_revision_locked(
+        self, run_dir: Path, run_id: str, record: Mapping[str, Any], expected_revision: int | None
+    ) -> dict[str, Any]:
         from videocap.io import atomic_write_jsonl
         from videocap.schema import validate_record
 
-        run_dir = self._dir(run_id)
         original = None
         for item in self.run_detail(run_id)["annotations"]:
             if item["video_id"] == record.get("video_id"):
@@ -683,6 +797,10 @@ class RunBrowser:
             for item in _read_jsonl(run_dir / "edit_attempts.jsonl")
             if item.get("video_id") == video_id
         ]
+        if expected_revision is not None and expected_revision != len(attempts):
+            raise RevisionConflict(
+                f"video {video_id!r} is at revision {len(attempts)}, expected {expected_revision}"
+            )
         revision_number = len(attempts) + 1
         payload: dict[str, Any] = {
             "schema_version": "videocap-revision/v0.1",

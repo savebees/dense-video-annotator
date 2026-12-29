@@ -279,6 +279,21 @@ def run_qa(
         if should_stop is not None and should_stop():
             interrupted = True
             break
+        # Expose the current QA video through the run directory for UI progress.
+        try:
+            atomic_write_json(
+                run_dir / "progress.json",
+                {
+                    "phase": "running",
+                    "stage": "qa",
+                    "current_video": str(record["video_id"]),
+                    "succeeded": len(documents_by_id),
+                    "failed": len(failures),
+                    "videos": len(records),
+                },
+            )
+        except OSError:
+            pass
         video_id = str(record["video_id"])
         existing_document = documents_by_id.get(video_id)
         if existing_document is not None and (

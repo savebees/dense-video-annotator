@@ -12,8 +12,26 @@
     return h ? `${h}:${String(m % 60).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}` : `${m}:${String(s % 60).padStart(2, "0")}`;
   };
 
+  // Optional access token: ?token=... on first load is remembered for this browser tab and
+  // attached to API calls and the SSE stream (EventSource cannot set custom headers).
+  const accessToken = (() => {
+    try {
+      const url = new URL(location.href);
+      const fromUrl = url.searchParams.get("token");
+      if (fromUrl) { sessionStorage.setItem("videocap_ui_token", fromUrl); url.searchParams.delete("token"); history.replaceState(null, "", url.toString()); return fromUrl; }
+      return sessionStorage.getItem("videocap_ui_token") || "";
+    } catch { return ""; }
+  })();
+  const withToken = (path) => {
+    if (!accessToken) return path;
+    const sep = path.includes("?") ? "&" : "?";
+    return `${path}${sep}token=${encodeURIComponent(accessToken)}`;
+  };
+
   async function api(path, options) {
-    const response = await fetch(path, options);
+    const init = options ? { ...options } : {};
+    if (accessToken) init.headers = { ...(init.headers || {}), "X-VideoCap-Token": accessToken };
+    const response = await fetch(path, init);
     let data = null;
     try { data = await response.json(); } catch { /* non-JSON */ }
     if (!response.ok) throw new Error((data && data.error) || `HTTP ${response.status}`);
@@ -54,7 +72,7 @@
   function connectEvents() {
     if (!("EventSource" in window)) { setInterval(() => loadRuns(true), 5000); return; }
     try {
-      const source = new EventSource("/api/events");
+      const source = new EventSource(withToken("/api/events"));
       source.addEventListener("update", () => { loadRuns(true).catch(() => {}); });
       source.onerror = () => { /* browser retries automatically */ };
     } catch { setInterval(() => loadRuns(true), 5000); }
@@ -401,7 +419,8 @@
         caption: body.querySelector(`[data-ecap="${index}"]`).value.trim(),
       }));
       try {
-        await api(`/api/runs/${encodeURIComponent(state.selectedRun)}/videos/${encodeURIComponent(videoId)}/revisions`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ captions, events: updatedEvents }) });
+        const currentRev = (state.detail.revisions && state.detail.revisions[videoId] ? state.detail.revisions[videoId].revision : 0);
+        await api(`/api/runs/${encodeURIComponent(state.selectedRun)}/videos/${encodeURIComponent(videoId)}/revisions`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ captions, events: updatedEvents, expected_revision: currentRev }) });
         toast("Revision saved");
         await selectRun(state.selectedRun, { silent: true });
         state.activeTab = "events"; renderVideo();
@@ -427,8 +446,8 @@
       try { await api(`/api/runs/${encodeURIComponent(state.selectedRun)}/qa`, { method: "POST" }); state.qa = null; state.activeTab = "qa"; renderVideo(); toast("QA generated from annotations"); }
       catch (error) { toast(error.message); } finally { $("gen-qa").disabled = false; }
     };
-    $("export-json").onclick = () => { if (state.selectedRun) window.location = `/api/runs/${encodeURIComponent(state.selectedRun)}/export?format=json`; };
-    $("export-csv").onclick = () => { if (state.selectedRun) window.location = `/api/runs/${encodeURIComponent(state.selectedRun)}/export?format=csv`; };
+    $("export-json").onclick = () => { if (state.selectedRun) window.location = withToken(`/api/runs/${encodeURIComponent(state.selectedRun)}/export?format=json`); };
+    $("export-csv").onclick = () => { if (state.selectedRun) window.location = withToken(`/api/runs/${encodeURIComponent(state.selectedRun)}/export?format=csv`); };
     $("rerun").onclick = resumeInterrupted;
     await loadRuns();
     connectEvents();

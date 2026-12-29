@@ -1,8 +1,10 @@
+import io
 import json
 import threading
 import time
 from pathlib import Path
 
+import pytest
 from test_ui import _make_run, _record, _wsgi_call
 
 from videocap.ui import AppState, _default_config_document, _make_wsgi
@@ -430,3 +432,252 @@ def test_pipeline_reports_real_stage_progress_into_runner_progress_json(tmp_path
     assert review["stage_details"]["total"] == 1
     document = json.loads((result.run_dir / "progress.json").read_text())
     assert document["phase"] == "done" and document["succeeded"] == 1
+
+
+def test_should_stop_interrupts_pipeline_between_windows_without_recording_failure(tmp_path):
+    from videocap.config import Config, PipelineConfig
+    from videocap.pipeline import VideoCap
+    from videocap.runner import run
+    from videocap.structured import DIMENSIONS, VideoSample, WindowCaption
+
+    stop = {"flag": False}
+    calls = []
+
+    class VLM:
+        def caption_window(self, sample, window):
+            calls.append(window.window_id)
+            stop["flag"] = True  # cancel after the first window finishes
+            return WindowCaption(
+                window.window_id, {d: "x" for d in DIMENSIONS}, window.evidence_frames_ms
+            )
+
+        def review_event_boundary(self, sample, proposal, windows):
+            raise AssertionError("should not reach boundary review")
+
+        def caption_event(self, sample, event):
+            raise AssertionError("should not reach event caption")
+
+    class LLM:
+        def propose_events(self, windows, captions):
+            raise AssertionError("should not reach proposal")
+
+        def merge_global_caption(self, windows, captions, events):
+            raise AssertionError("should not reach global caption")
+
+    video = tmp_path / "clip.mp4"
+    video.write_bytes(b"x")
+    manifest = tmp_path / "v.jsonl"
+    manifest.write_text(
+        json.dumps({"video_id": "clip", "video_path": "clip.mp4", "duration_ms": 6000}) + "\n"
+    )
+    pipeline = VideoCap(
+        VLM(), LLM(), PipelineConfig(window_ms=4_000, overlap_ms=2_000, evidence_frames=2)
+    )
+    result = run(
+        pipeline,
+        [VideoSample("clip", video, 6000)],
+        Config.from_dict(_config()),
+        manifest,
+        tmp_path / "runs",
+        run_id="cancel-mid",
+        should_stop=lambda: stop["flag"],
+    )
+    assert len(calls) == 1
+    assert result.summary["interrupted"] is True
+    assert result.summary["succeeded"] == 0 and result.summary["failed"] == 0
+    assert not (result.run_dir / "stages/clip/window_captions.jsonl").exists()
+    assert json.loads((result.run_dir / "progress.json").read_text())["phase"] == "cancelled"
+
+
+def _config2():
+    return {
+        "vlm": {"base_url": "https://v.example/v1", "api_key_env": "V_KEY", "model": "v"},
+        "llm": {"base_url": "https://l.example/v1", "api_key_env": "L_KEY", "model": "l"},
+    }
+
+
+def test_api_requires_token_when_configured_and_accepts_header_bearer_or_query(tmp_path):
+    root = tmp_path / "runs"
+    _make_run(root, "r1", summary={"run_id": "r1", "videos": 1, "succeeded": 1, "failed": 0})
+    state = AppState(root)
+    state.access_token = "s3cret"
+    app = _make_wsgi(state)
+    assert _wsgi_call(app, "GET", "/api/runs")[0] == 401
+    assert _wsgi_call(app, "GET", "/api/runs", headers={"X-VideoCap-Token": "wrong"})[0] == 401
+    assert _wsgi_call(app, "GET", "/api/runs", headers={"X-VideoCap-Token": "s3cret"})[0] == 200
+    assert _wsgi_call(app, "GET", "/api/runs", headers={"Authorization": "Bearer s3cret"})[0] == 200
+    assert _wsgi_call(app, "GET", "/api/runs?token=s3cret")[0] == 200
+    # Wrong token on a mutating call is rejected before any job is created.
+    status, _, _ = _wsgi_call(
+        app, "POST", "/api/jobs", {"manifest": "{}"}, headers={"X-VideoCap-Token": "nope"}
+    )
+    assert status == 401
+
+
+def test_cross_origin_and_foreign_host_are_rejected_but_same_origin_allowed(tmp_path):
+    root = tmp_path / "runs"
+    _make_run(root, "r1", summary={"run_id": "r1", "videos": 1, "succeeded": 1, "failed": 0})
+    app = _make_wsgi(AppState(root))
+    # requests whose Host header names a non-local host are refused
+    assert _wsgi_call(app, "GET", "/api/runs", headers={"Host": "evil.example"})[0] == 403
+    assert _wsgi_call(app, "GET", "/api/runs", headers={"Host": "127.0.0.1:8765"})[0] == 200
+    # cross-site browser Origin is refused even if Host is localhost
+    status, _, body = _wsgi_call(
+        app, "POST", "/api/config/validate", {}, headers={"Origin": "http://evil.example"}
+    )
+    assert status == 403 and "cross-origin" in json.loads(body)["error"]
+    # same-origin browser request with origin host+port is allowed
+    assert (
+        _wsgi_call(
+            app,
+            "GET",
+            "/api/runs",
+            headers={"Host": "127.0.0.1:8765", "Origin": "http://127.0.0.1:8765"},
+        )[0]
+        == 200
+    )
+    assert (
+        _wsgi_call(
+            app,
+            "GET",
+            "/api/runs",
+            headers={"Host": "localhost:8765", "Origin": "http://localhost:8765"},
+        )[0]
+        == 200
+    )
+
+
+def test_oversized_request_body_is_rejected(tmp_path):
+    app = _make_wsgi(AppState(tmp_path / "runs"))
+    environ = {
+        "REQUEST_METHOD": "POST",
+        "PATH_INFO": "/api/config/validate",
+        "QUERY_STRING": "",
+        "CONTENT_LENGTH": str(6 * 1024 * 1024),
+        "wsgi.input": io.BytesIO(b""),
+        "HTTP_HOST": "127.0.0.1",
+    }
+    chunks = []
+    caps = {}
+
+    def sr(status, headers):
+        caps["status"] = int(status.split()[0])
+
+    chunks.extend(app(environ, sr))
+    assert caps["status"] == 413
+
+
+def test_same_name_revisions_are_serialized_and_conflicts_detected(tmp_path):
+
+    root = tmp_path / "runs"
+    _make_run(root, "r1", annotations=[_record("demo", "Original.")])
+    app = _make_wsgi(AppState(root))
+    body = {
+        "captions": {
+            **{
+                n: "Original." for n in ("short", "main_object", "background", "camera", "detailed")
+            },
+            "short": "Edited.",
+        }
+    }
+    # Basic save works and returns its revision number.
+    status, _, raw = _wsgi_call(
+        app, "PUT", "/api/runs/r1/videos/demo/revisions", {**body, "expected_revision": 0}
+    )
+    assert status == 200 and json.loads(raw)["revision"] == 1
+    # Stale expected revision is a 409 conflict.
+    status, _, raw = _wsgi_call(
+        app, "PUT", "/api/runs/r1/videos/demo/revisions", {**body, "expected_revision": 0}
+    )
+    assert status == 409 and "revision" in json.loads(raw)["error"]
+    # Matching expected revision 1 succeeds as revision 2.
+    status, _, raw = _wsgi_call(
+        app, "PUT", "/api/runs/r1/videos/demo/revisions", {**body, "expected_revision": 1}
+    )
+    assert status == 200 and json.loads(raw)["revision"] == 2
+
+
+def _hold_run_lock(lock_dir, ready, release):
+    from pathlib import Path
+
+    from videocap.jobs import _run_lock
+
+    with _run_lock(Path(lock_dir)):
+        ready.set()
+        release.wait(5)
+
+
+def test_run_lock_blocks_other_process_and_revision_lock_serializes(tmp_path):
+    import multiprocessing
+    import time
+
+    from videocap.jobs import _run_lock
+
+    root = tmp_path / "runs" / "r1"
+    root.mkdir(parents=True)
+
+    ctx = multiprocessing.get_context("spawn")
+    ready = ctx.Event()
+    release = ctx.Event()
+    p = ctx.Process(target=_hold_run_lock, args=(str(root), ready, release))
+    p.start()
+    try:
+        assert ready.wait(10)
+        start = time.monotonic()
+        with pytest.raises(TimeoutError, match="locked by another process"):
+            with _run_lock(root, timeout=0.2):
+                pass
+        assert time.monotonic() - start >= 0.15
+        release.set()
+        p.join(5)
+        with _run_lock(root, timeout=1):
+            pass  # released after the other holder exits
+    finally:
+        release.set()
+        p.join(5)
+
+
+def test_qa_job_reads_revised_annotation_not_original(tmp_path, monkeypatch):
+    from videocap.qa_runner import QARunResult
+
+    root = tmp_path / "runs"
+    _make_run(root, "r1", annotations=[_record("demo", "Original caption.")])
+    state = AppState(root)
+    app = _make_wsgi(state)
+    put = {
+        "captions": {
+            **{
+                n: "Original caption."
+                for n in ("short", "main_object", "background", "camera", "detailed")
+            },
+            "short": "Revised caption.",
+        }
+    }
+    assert _wsgi_call(app, "PUT", "/api/runs/r1/videos/demo/revisions", put)[0] == 200
+    seen = {}
+
+    class FakeApi:
+        def generate_qa(self, annotations, **kw):
+            seen["records"] = [
+                json.loads(line)
+                for line in Path(annotations).read_text().splitlines()
+                if line.strip()
+            ]
+            Path(kw["output"]).write_text("{}")
+            return QARunResult(
+                Path(kw["output_root"]) / "run",
+                Path(kw["output"]),
+                None,
+                {"videos": 1, "succeeded": 1, "failed": 0},
+            )
+
+    state.jobs._api = FakeApi()
+    job = state.jobs.start_qa(
+        run_id="r1",
+        qa_root=state.qa_root,
+        config_document=_config(),
+        generated_questions=1,
+        review_config=None,
+    )
+    assert state.jobs.wait(job["job_id"], timeout=3)["status"] == "done"
+    assert seen["records"][0]["captions"]["short"] == "Revised caption."

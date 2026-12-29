@@ -198,6 +198,19 @@ def _parser() -> argparse.ArgumentParser:
         "--open", action="store_true", dest="open_browser", help="Open the interface in a browser"
     )
     ui.add_argument("--config", help="Default model/pipeline config shown in the New run form")
+    ui.add_argument(
+        "--token",
+        help=(
+            "Require this access token for the UI/API (or set VIDEOCAP_UI_TOKEN); "
+            "mandatory for non-loopback hosts"
+        ),
+    )
+    ui.add_argument(
+        "--allowed-host",
+        action="append",
+        dest="allowed_hosts",
+        help="Extra Host header value accepted by the UI (repeatable)",
+    )
     return parser
 
 
@@ -286,6 +299,8 @@ def main(argv: list[str] | None = None) -> int:
             runs_root=args.runs_root,
             open_browser=args.open_browser,
             config_path=args.config,
+            access_token=args.token,
+            allowed_hosts=args.allowed_hosts,
         )
         return 0
     raise AssertionError(f"unknown command: {args.command}")

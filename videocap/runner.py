@@ -229,6 +229,8 @@ def run(
 
     if hasattr(pipeline, "progress_hook"):
         pipeline.progress_hook = stage_hook
+    if hasattr(pipeline, "should_stop"):
+        pipeline.should_stop = should_stop
     cancelled = False
     set_progress(phase="running", stage="starting", current_video=None)
     for sample in samples:
@@ -253,6 +255,12 @@ def run(
             completed[sample.video_id] = record
             failures.pop(sample.video_id, None)
         except Exception as exc:
+            cause = exc
+            while isinstance(cause, PipelineStageError) and cause.cause is not None:
+                cause = cause.cause  # type: ignore[assignment]
+            if isinstance(cause, InterruptedError):
+                cancelled = True
+                break
             failure = _describe_failure(sample, exc)
             failures[sample.video_id] = failure
             sample_dir.mkdir(parents=True, exist_ok=True)

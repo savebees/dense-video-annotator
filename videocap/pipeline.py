@@ -63,6 +63,12 @@ class VideoCap:
         self.config = config
         # Optional observer called as (stage_id, details) before each stage starts.
         self.progress_hook: Callable[[str, Mapping[str, Any]], None] | None = None
+        # Cooperative cancellation probe checked between stages, windows, and events.
+        self.should_stop: Callable[[], bool] | None = None
+
+    def _stopped(self) -> bool:
+        probe = getattr(self, "should_stop", None)
+        return bool(probe and probe())
 
     def _report(self, stage: str, **details: Any) -> None:
         hook = getattr(self, "progress_hook", None)
@@ -96,6 +102,8 @@ class VideoCap:
     def _process(self, sample: VideoSample, output_dir: Path) -> Mapping[str, Any]:
         output_dir.mkdir(parents=True, exist_ok=False)
         with self._stage("planning"):
+            if self._stopped():
+                raise InterruptedError("cancelled before planning")
             self._report("planning", video_id=sample.video_id)
             windows = processing_windows(sample.duration_ms, self.config)
             atomic_write_jsonl(
@@ -105,13 +113,27 @@ class VideoCap:
 
         with self._stage("window_caption"):
             self._report("window_caption", video_id=sample.video_id, windows=len(windows))
-            window_captions = tuple(self.vlm.caption_window(sample, window) for window in windows)
+            window_captions_list = []
+            for index, window in enumerate(windows):
+                if self._stopped():
+                    raise InterruptedError("cancelled during window captioning")
+                self._report(
+                    "window_caption",
+                    video_id=sample.video_id,
+                    window=window.window_id,
+                    done=index,
+                    total=len(windows),
+                )
+                window_captions_list.append(self.vlm.caption_window(sample, window))
+            window_captions = tuple(window_captions_list)
             atomic_write_jsonl(
                 output_dir / "window_captions.jsonl",
                 (caption.to_dict() for caption in window_captions),
             )
 
         with self._stage("event_proposal"):
+            if self._stopped():
+                raise InterruptedError("cancelled before event proposal")
             self._report("event_proposal", video_id=sample.video_id, windows=len(windows))
             proposals = self.llm.propose_events(windows, window_captions)
             if not proposals:
@@ -124,6 +146,8 @@ class VideoCap:
         with self._stage("boundary_review"):
             reviews_list = []
             for index, proposal in enumerate(proposals):
+                if self._stopped():
+                    raise InterruptedError("cancelled during boundary review")
                 self._report(
                     "boundary_review",
                     video_id=sample.video_id,
@@ -166,6 +190,8 @@ class VideoCap:
         with self._stage("event_caption"):
             captions_list = []
             for index, event in enumerate(events):
+                if self._stopped():
+                    raise InterruptedError("cancelled during event captioning")
                 self._report(
                     "event_caption",
                     video_id=sample.video_id,
@@ -184,6 +210,8 @@ class VideoCap:
             )
 
         with self._stage("global_caption"):
+            if self._stopped():
+                raise InterruptedError("cancelled before global caption")
             self._report("global_caption", video_id=sample.video_id)
             global_captions = self.llm.merge_global_caption(
                 windows,
