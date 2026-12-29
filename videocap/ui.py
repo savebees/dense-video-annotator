@@ -261,6 +261,30 @@ def _make_wsgi(state: AppState) -> Callable[..., Any]:
             if method == "GET" and path == "/api/config/defaults":
                 return respond(200, _default_config_document(state.config_path))
 
+            if method == "GET" and path == "/api/providers":
+                from videocap.providers import preset_table
+
+                return respond(200, {"providers": preset_table()})
+
+            match = re.fullmatch(r"/api/providers/([^/]+)", path)
+            if match and method == "GET":
+                from videocap.providers import get_preset
+
+                try:
+                    preset = get_preset(match.group(1))
+                except ValueError as exc:
+                    return respond(404, _error(str(exc), 404))
+                return respond(
+                    200,
+                    {
+                        "name": preset.name,
+                        "label": preset.label,
+                        "kind": preset.kind,
+                        "config": preset.config_document(),
+                        "notes": preset.notes,
+                    },
+                )
+
             if method == "GET" and path == "/api/config/source":
                 path_used = state.config_path
                 return respond(
@@ -276,10 +300,14 @@ def _make_wsgi(state: AppState) -> Callable[..., Any]:
             if method == "POST" and path == "/api/config/validate":
                 document = _read_body(environ)
                 try:
-                    resolved = Config.from_dict(document).to_dict()
+                    parsed = Config.from_dict(document)
+                    from videocap.providers import validate_provider_fields
+
+                    warnings = validate_provider_fields(parsed)
+                    resolved = parsed.to_dict()
                 except Exception as exc:
                     return respond(400, _error(f"{type(exc).__name__}: {exc}"))
-                return respond(200, {"config": resolved})
+                return respond(200, {"config": resolved, "warnings": warnings})
 
             if method == "POST" and path == "/api/manifest":
                 body = _read_body(environ)
@@ -663,15 +691,15 @@ def _default_config_document(config_path: str | Path | None = None) -> dict[str,
             "output_name": "annotations.jsonl",
         },
         "vlm": {
-            "base_url": "https://api.siliconflow.cn/v1",
-            "api_key_env": "SILICONFLOW_API_KEY",
-            "model": "Qwen/Qwen3-VL-32B-Instruct",
+            "base_url": "https://open.bigmodel.cn/api/paas/v4",
+            "api_key_env": "ZHIPU_API_KEY",
+            "model": "glm-4.6v-flash",
             "timeout_sec": 300,
         },
         "llm": {
-            "base_url": "https://vyceai.com/v1",
-            "api_key_env": "VYCE_API_KEY",
-            "model": "gpt-5.6-luna",
+            "base_url": "https://api.deepseek.com",
+            "api_key_env": "DEEPSEEK_API_KEY",
+            "model": "deepseek-flash",
             "timeout_sec": 300,
         },
     }

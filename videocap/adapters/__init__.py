@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, TypeVar
 
@@ -44,9 +43,9 @@ _PARSE_RETRY_MESSAGE = (
 
 class ChatClient:
     def __init__(self, config: ModelConfig) -> None:
-        api_key = os.getenv(config.api_key_env)
-        if not api_key:
-            raise RuntimeError(f"missing API key environment variable: {config.api_key_env}")
+        from videocap.providers import is_local_model, resolve_api_key
+
+        api_key = resolve_api_key(config.api_key_env, local=is_local_model(config))
         self.model = config.model
         self.extra_body = dict(config.extra_body)
         self.max_parse_retries = config.max_parse_retries

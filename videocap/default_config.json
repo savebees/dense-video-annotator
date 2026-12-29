@@ -6,22 +6,32 @@
     "output_name": "annotations.jsonl"
   },
   "vlm": {
-    "base_url": "https://api.siliconflow.cn/v1",
-    "api_key_env": "SILICONFLOW_API_KEY",
-    "model": "Qwen/Qwen3-VL-32B-Instruct",
+    "base_url": "https://open.bigmodel.cn/api/paas/v4",
+    "api_key_env": "ZHIPU_API_KEY",
+    "model": "glm-4.6v-flash",
     "frame_height": 460,
     "timeout_sec": 300,
     "max_retries": 2,
     "max_parse_retries": 2,
-    "max_tokens": 1500
+    "max_tokens": 1500,
+    "extra_body": {
+      "thinking": {
+        "type": "disabled"
+      }
+    }
   },
   "llm": {
-    "base_url": "https://vyceai.com/v1",
-    "api_key_env": "VYCE_API_KEY",
-    "model": "gpt-5.6-luna",
+    "base_url": "https://api.deepseek.com",
+    "api_key_env": "DEEPSEEK_API_KEY",
+    "model": "deepseek-flash",
     "timeout_sec": 300,
     "max_retries": 2,
     "max_parse_retries": 2,
-    "max_tokens": 2500
+    "max_tokens": 2500,
+    "extra_body": {
+      "thinking": {
+        "type": "disabled"
+      }
+    }
   }
 }

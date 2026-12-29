@@ -177,3 +177,47 @@ uv run python scripts/create_manifest.py clip1.mp4 clip2.mp4 --output videos.jso
 Writes one record per file with absolute video paths, `ffprobe` durations, sanitized
 `video_id`s (deduplicated with `_2`, `_3` suffixes) and optional `metadata.split`. The web UI
 uses the same builder behind "Build manifest".
+
+## Provider presets
+
+`videocap providers` lists the built-in OpenAI-compatible presets. `--config NAME --output FILE`
+writes that preset as a ready-to-edit config file.
+
+| Preset | VLM | LLM | Key env |
+| --- | --- | --- | --- |
+| `zhipu_deepseek` (default) | Zhipu `glm-4.6v-flash` | DeepSeek `deepseek-flash` | `ZHIPU_API_KEY`, `DEEPSEEK_API_KEY` |
+| `siliconflow` | `Qwen/Qwen3-VL-32B-Instruct` | `deepseek-ai/DeepSeek-V4.1-Flash` | `SILICONFLOW_API_KEY` |
+| `openai` | `gpt-6-luna` | `gpt-6-luna` | `OPENAI_API_KEY` |
+| `openrouter` | `qwen/qwen3-vl-30b-a3b-instruct` | `openai/gpt-6-luna` | `OPENROUTER_API_KEY` |
+| `alibaba` | `qwen3-vl-plus` | `qwen-plus` | `DASHSCOPE_API_KEY` |
+| `volcengine` | `doubao-seed-2-2-turbo-261215` | same | `ARK_API_KEY` |
+| `gemini` | `gemini-3.8-flash` | same | `GEMINI_API_KEY` |
+| `groq` | `meta-llama/llama-4-scout-17b-16e-instruct` | `llama-3.3-70b-versatile` | `GROQ_API_KEY` |
+| `mistral` | `pixtral-12b-2409` | `mistral-small-latest` | `MISTRAL_API_KEY` |
+| `together` | `Qwen/Qwen3-VL-30B-A3B-Instruct` | `meta-llama/Llama-3.3-70B-Instruct-Turbo` | `TOGETHER_API_KEY` |
+| `vllm` (local) | `Qwen/Qwen3-VL-8B-Instruct` | same | `LOCAL_API_KEY` (optional) |
+| `ollama` (local) | `qwen3-vl:8b` | same | `LOCAL_API_KEY` (optional) |
+
+Presets are starting points: vendor model catalogues change often, so edit the JSON to the
+model or gateway endpoint available to your account. Any OpenAI Chat Completions compatible
+endpoint (including self-hosted gateways) works by writing a normal `vlm`/`llm` block with
+`base_url`, `api_key_env` and `model`; for localhost endpoints set `api_key_env` to
+`LOCAL_API_KEY`, and the adapter sends a placeholder key when the environment variable is unset.
+
+### Local runtimes
+
+```bash
+# vLLM (needs a GPU with enough VRAM for an 8B vision model)
+vllm serve Qwen/Qwen3-VL-8B-Instruct --port 8000 --max-model-len 32768
+uv run videocap providers --config vllm --output configs/vllm.json
+uv run videocap run videos.jsonl --config configs/vllm.json --output-root runs
+
+# Ollama
+ollama pull qwen3-vl:8b
+uv run videocap providers --config ollama --output configs/ollama.json
+uv run videocap run videos.jsonl --config configs/ollama.json --output-root runs
+```
+
+Local models must support OpenAI-style `image_url` data URIs (all presets above do).
+`--config` also applies to `videocap qa --config` and `videocap ui --config`; the web UI's
+"Choose a provider preset" selector fills the config box from the same list.

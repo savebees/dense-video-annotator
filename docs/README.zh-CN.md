@@ -78,12 +78,25 @@ uv sync --locked
 也可以 `python -m venv .venv && source .venv/bin/activate && pip install -e .`，之后把下文
 `uv run videocap` 换成 `videocap`。
 
-1. 在 [`configs/videocap.json`](../configs/videocap.json) 中填写 provider 和模型。
+1. 选择 provider 配置。示例配置使用最便宜的默认组合：智谱 `glm-4.6v-flash` 做 VLM、DeepSeek
+   `deepseek-flash` 做 LLM。其他云厂商和本地运行时都提供预设：
+
+   ```bash
+   uv run videocap providers                       # 查看全部预设
+   uv run videocap providers --config siliconflow --output configs/siliconflow.json
+   ```
+
+   也可以直接编辑 [`configs/videocap.json`](../configs/videocap.json)。
 2. 导出 `api_key_env` 指定的环境变量：
 
    ```bash
-   export SILICONFLOW_API_KEY="..."
+   export ZHIPU_API_KEY="..."      # VLM 密钥
+   export DEEPSEEK_API_KEY="..."   # LLM 密钥
    ```
+
+   每个预设会提示自己需要的环境变量。本地 OpenAI 兼容运行时（Ollama、vLLM）默认使用
+   `LOCAL_API_KEY`，未设置时会发送占位密钥，不需要真实 key。完整清单见
+   [reference.md](reference.md#provider-presets)（英文）。
 
 3. 运行：
 

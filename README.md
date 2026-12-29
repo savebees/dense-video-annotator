@@ -84,12 +84,28 @@ uv sync --locked
 Prefer `pip`? `python -m venv .venv && source .venv/bin/activate && pip install -e .`, then use
 `videocap` instead of `uv run videocap` below.
 
-1. Edit providers and models in [`configs/videocap.json`](configs/videocap.json).
+1. Pick a provider configuration. The example config uses the cheapest default pair — Zhipu
+   `glm-4.6v-flash` for the VLM and DeepSeek `deepseek-flash` for the LLM. Other providers and
+   local runtimes ship as presets:
+
+   ```bash
+   uv run videocap providers                       # list all presets
+   uv run videocap providers --config siliconflow --output configs/siliconflow.json
+   ```
+
+   Then edit the resulting JSON (or [`configs/videocap.json`](configs/videocap.json)) to point at
+   the models you want.
 2. Export the API key named by `api_key_env`:
 
    ```bash
-   export SILICONFLOW_API_KEY="..."
+   export ZHIPU_API_KEY="..."      # VLM key
+   export DEEPSEEK_API_KEY="..."   # LLM key
    ```
+
+   Each preset names its own environment variables. Local OpenAI-compatible runtimes (Ollama,
+   vLLM) use `LOCAL_API_KEY`; when it is unset they send a placeholder key, and no real key is
+   required. See [docs/reference.md](docs/reference.md#provider-presets) for the full provider
+   matrix.
 
 3. Run a batch:
 

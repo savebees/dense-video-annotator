@@ -77,3 +77,4 @@ details.builder textarea { width:100%; margin:4px 0; }
 .event input.et { width:88px; font:12px ui-monospace,Menlo,monospace; margin-left:4px; }
 .rev-tag { font-size:11px; background:#e0f5e9; color:var(--ok); border-radius:999px; padding:1px 8px; margin-left:6px; }
 .qa-empty { color:var(--muted); padding:6px 0; }
+select { font:13px -apple-system,'Segoe UI',sans-serif; border:1px solid var(--line); border-radius:6px; padding:5px 8px; background:#fff; color:var(--ink); width:100%; }

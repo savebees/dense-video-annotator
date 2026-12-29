@@ -211,6 +211,15 @@ def _parser() -> argparse.ArgumentParser:
         dest="allowed_hosts",
         help="Extra Host header value accepted by the UI (repeatable)",
     )
+    providers = subcommands.add_parser(
+        "providers", help="List built-in VLM/LLM provider presets, or write a config for one"
+    )
+    providers.add_argument(
+        "--config", metavar="NAME", help="Provider preset to write as a config file"
+    )
+    providers.add_argument(
+        "--output", help="Write the preset config JSON to this path (use with --config)"
+    )
     return parser
 
 
@@ -289,6 +298,25 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(args.output)
         print(_format_qa_report(result), file=sys.stderr)
+        return 0
+    if args.command == "providers":
+        from videocap.providers import get_preset, preset_table
+
+        if args.config:
+            preset = get_preset(args.config)
+            output = args.output or f"configs/{preset.name}.json"
+            atomic_write_json(Path(output).expanduser(), preset.config_document())
+            print(output)
+            return 0
+        if args.output:
+            raise ValueError("--output requires --config NAME")
+        table = preset_table()
+        width = max(len(item["name"]) for item in table)
+        print(f"{'name'.ljust(width)}  kind   vlm model / llm model")
+        for item in table:
+            label = f"{item['name'].ljust(width)}  {item['kind']:5s}"
+            models = f"{item['vlm_model']} / {item['llm_model']}  [{item['vlm_api_key_env']}]"
+            print(f"{label}  {models}")
         return 0
     if args.command == "ui":
         from videocap.ui import serve

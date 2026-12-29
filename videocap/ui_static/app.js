@@ -382,7 +382,8 @@
     try {
       const parsed = JSON.parse($("config").value);
       const checked = await api("/api/config/validate", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(parsed) });
-      msg.textContent = `Config OK: vlm ${checked.config.vlm.model} · llm ${checked.config.llm.model}`;
+      const warn = checked.warnings && checked.warnings.length ? ` · ${checked.warnings.join("; ")}` : "";
+      msg.textContent = `Config OK: vlm ${checked.config.vlm.model} · llm ${checked.config.llm.model}${warn}`;
     } catch (error) { msg.style.color = "#b42318"; msg.textContent = error.message; }
   }
 
@@ -431,6 +432,19 @@
   async function init() {
     try { const data = await api("/api/config/defaults"); $("config").value = JSON.stringify(data, null, 2); }
     catch { $("config").value = "{}"; }
+    try {
+      const { providers } = await api("/api/providers");
+      const select = $("provider-preset");
+      select.innerHTML = '<option value="">Choose a provider preset…</option>' + providers.map((item) => `<option value="${esc(item.name)}" title="${esc(item.notes)}">${esc(item.label)} (${esc(item.kind)})</option>`).join("");
+      select.onchange = async () => {
+        if (!select.value) return;
+        try {
+          const preset = await api(`/api/providers/${encodeURIComponent(select.value)}`);
+          $("config").value = JSON.stringify(preset.config, null, 2);
+          toast(`${preset.label} loaded${preset.notes ? " — " + preset.notes : ""}`);
+        } catch (error) { toast(error.message); }
+      };
+    } catch { /* provider picker is optional */ }
     $("store-path").textContent = location.origin;
     $("toggle-new").onclick = () => $("new-run").classList.toggle("hidden");
     $("refresh-runs").onclick = () => loadRuns(true);

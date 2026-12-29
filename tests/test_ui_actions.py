@@ -681,3 +681,48 @@ def test_qa_job_reads_revised_annotation_not_original(tmp_path, monkeypatch):
     )
     assert state.jobs.wait(job["job_id"], timeout=3)["status"] == "done"
     assert seen["records"][0]["captions"]["short"] == "Revised caption."
+
+
+def test_provider_presets_api_lists_and_returns_config(tmp_path):
+    app = _make_wsgi(AppState(tmp_path / "runs"))
+    status, _, body = _wsgi_call(app, "GET", "/api/providers")
+    assert status == 200
+    providers = json.loads(body)["providers"]
+    assert any(p["name"] == "zhipu_deepseek" for p in providers)
+    assert any(p["name"] == "ollama" for p in providers)
+    status, _, body = _wsgi_call(app, "GET", "/api/providers/ollama")
+    assert status == 200 and json.loads(body)["kind"] == "local"
+    assert json.loads(body)["config"]["vlm"]["base_url"] == "http://127.0.0.1:11434/v1"
+    assert _wsgi_call(app, "GET", "/api/providers/missing")[0] == 404
+
+
+def test_default_config_is_zhipu_plus_deepseek(tmp_path):
+    app = _make_wsgi(AppState(tmp_path / "runs"))
+    config = json.loads(_wsgi_call(app, "GET", "/api/config/defaults")[2])
+    assert (
+        config["vlm"]["model"] == "glm-4.6v-flash"
+        and config["vlm"]["api_key_env"] == "ZHIPU_API_KEY"
+    )
+    assert (
+        config["llm"]["model"] == "deepseek-flash"
+        and config["llm"]["api_key_env"] == "DEEPSEEK_API_KEY"
+    )
+
+
+def test_validate_config_endpoint_warns_on_local_endpoint_with_real_key(tmp_path):
+    app = _make_wsgi(AppState(tmp_path / "runs"))
+    config = {
+        "vlm": {
+            "base_url": "http://127.0.0.1:11434/v1",
+            "api_key_env": "WRONG_KEY",
+            "model": "qwen3-vl:8b",
+        },
+        "llm": {
+            "base_url": "https://api.deepseek.com",
+            "api_key_env": "DEEPSEEK_API_KEY",
+            "model": "deepseek-flash",
+        },
+    }
+    status, _, body = _wsgi_call(app, "POST", "/api/config/validate", config)
+    result = json.loads(body)
+    assert status == 200 and result["warnings"] and "LOCAL_API_KEY" in result["warnings"][0]
