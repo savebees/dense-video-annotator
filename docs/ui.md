@@ -52,6 +52,39 @@ the annotation format changes. `videocap run ... --resume` and the Python API
 (`videocap.run_status`) see the same run, and runs created from the CLI without a manifest
 snapshot still appear in the list with their annotations.
 
+### Progress, cancellation and resume
+
+Each running annotation writes `progress.json` into its run directory whenever a pipeline stage
+changes: `phase`, `stage` (for example `window_caption`, `boundary_review`, `event_caption`),
+`current_video`, `stage_details` (`done`/`total` for per-event stages), `videos`, `succeeded`,
+`failed`. Card and detail progress include this document. A running or queued job shows a
+**Cancel** button; cancellation is cooperative (the current in-flight model call finishes, then
+no further videos or stages are started), writes `"interrupted": true` to the summary, and the
+job status becomes `cancelled`. The run stays resumable: **Continue interrupted run / Retry
+failed videos** restarts the same run through `--resume`. Restarting the UI server marks
+unfinished jobs as `interrupted`; their runs remain resumable.
+
+### QA job reports and configuration
+
+LLM QA jobs keep reports apart from deterministic QA: every reviewed run writes
+`qa_reports/qa-report__<review-config-hash>__g<questions>.json`, plus `latest.json`; an
+unreviewed job writes `latest.none.json`. `qa-status` and `/qa-report` always follow whichever
+pointer is newest, so an unreviewed rerun never exposes an older review as if it belonged to
+the new run. Older report files remain on disk for audit.
+
+The New run config example comes from a package-bundled default (`videocap/default_config.json`)
+unless the server was started with `videocap ui --config <file>`; it no longer depends on the
+current working directory. `GET /api/config/source` reports which source is active.
+
+### Human revisions
+
+The video editor (**Edit captions / events**) saves a revision through
+`PUT /api/runs/{run_id}/videos/{video_id}/revisions` with `captions` and `events`. Revisions
+append to `revisions.jsonl` with a revision number and the SHA-256 of the original annotation;
+`annotations.jsonl` is never changed. `GET /api/runs/{run_id}` returns both the effective
+(revised) records and `annotations_original`, exports and QA use the effective records, and the
+UI marks revised videos with a revision tag. History: `GET /api/runs/{run_id}/revisions`.
+
 The browser talks to a small JSON API:
 
 | Method | Path | Purpose |
@@ -69,6 +102,10 @@ The browser talks to a small JSON API:
 | `POST` | `/api/jobs` | Validate a manifest and start a background annotation run. |
 | `GET` | `/api/jobs/{job_id}` | Job status and progress. |
 | `POST` | `/api/jobs/resume` | Retry failed videos of a UI-created run. |
+| `POST` | `/api/jobs/{job_id}/cancel` | Request cancellation of a queued/running job. |
+| `GET` | `/api/runs/{run_id}/revisions` | Effective annotations' revision records. |
+| `PUT` | `/api/runs/{run_id}/videos/{video_id}/revisions` | Append a human revision (`captions`/`events`); original stays untouched. |
+| `GET` | `/api/config/source` | Which default config source the UI is using. |
 | `POST` | `/api/manifest` | Build manifest JSONL from explicit local video paths. |
 | `POST` | `/api/config/validate` | Validate a config document and return the resolved one. |
 | `GET` | `/api/config/defaults` | The example configuration. |

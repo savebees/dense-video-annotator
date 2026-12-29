@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -61,6 +61,13 @@ class VideoCap:
         self.vlm = vlm
         self.llm = llm
         self.config = config
+        # Optional observer called as (stage_id, details) before each stage starts.
+        self.progress_hook: Callable[[str, Mapping[str, Any]], None] | None = None
+
+    def _report(self, stage: str, **details: Any) -> None:
+        hook = getattr(self, "progress_hook", None)
+        if callable(hook):
+            hook(stage, details)
 
     @staticmethod
     @contextmanager
@@ -89,6 +96,7 @@ class VideoCap:
     def _process(self, sample: VideoSample, output_dir: Path) -> Mapping[str, Any]:
         output_dir.mkdir(parents=True, exist_ok=False)
         with self._stage("planning"):
+            self._report("planning", video_id=sample.video_id)
             windows = processing_windows(sample.duration_ms, self.config)
             atomic_write_jsonl(
                 output_dir / "processing_windows.jsonl",
@@ -96,6 +104,7 @@ class VideoCap:
             )
 
         with self._stage("window_caption"):
+            self._report("window_caption", video_id=sample.video_id, windows=len(windows))
             window_captions = tuple(self.vlm.caption_window(sample, window) for window in windows)
             atomic_write_jsonl(
                 output_dir / "window_captions.jsonl",
@@ -103,6 +112,7 @@ class VideoCap:
             )
 
         with self._stage("event_proposal"):
+            self._report("event_proposal", video_id=sample.video_id, windows=len(windows))
             proposals = self.llm.propose_events(windows, window_captions)
             if not proposals:
                 raise ValueError("LLM returned no event proposals")
@@ -112,8 +122,22 @@ class VideoCap:
             )
 
         with self._stage("boundary_review"):
-            reviews = tuple(
-                self.vlm.review_event_boundary(sample, proposal, windows) for proposal in proposals
+            reviews_list = []
+            for index, proposal in enumerate(proposals):
+                self._report(
+                    "boundary_review",
+                    video_id=sample.video_id,
+                    event=proposal.event_id,
+                    done=index,
+                    total=len(proposals),
+                )
+                reviews_list.append(self.vlm.review_event_boundary(sample, proposal, windows))
+            reviews = tuple(reviews_list)
+            self._report(
+                "boundary_review",
+                video_id=sample.video_id,
+                done=len(proposals),
+                total=len(proposals),
             )
         rejected = tuple(
             {
@@ -140,13 +164,27 @@ class VideoCap:
             )
 
         with self._stage("event_caption"):
-            event_captions = tuple(self.vlm.caption_event(sample, event) for event in events)
+            captions_list = []
+            for index, event in enumerate(events):
+                self._report(
+                    "event_caption",
+                    video_id=sample.video_id,
+                    event=event.event_id,
+                    done=index,
+                    total=len(events),
+                )
+                captions_list.append(self.vlm.caption_event(sample, event))
+            event_captions = tuple(captions_list)
+            self._report(
+                "event_caption", video_id=sample.video_id, done=len(events), total=len(events)
+            )
             atomic_write_jsonl(
                 output_dir / "event_captions.jsonl",
                 (caption.to_dict() for caption in event_captions),
             )
 
         with self._stage("global_caption"):
+            self._report("global_caption", video_id=sample.video_id)
             global_captions = self.llm.merge_global_caption(
                 windows,
                 window_captions,

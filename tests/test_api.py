@@ -83,7 +83,16 @@ def test_run_pipeline_wires_manifest_config_and_returns_a_handle(tmp_path, monke
             return record
 
     def fake_run(
-        pipeline, samples, config, manifest_path, output_root, *, run_id=None, resume=False
+        pipeline,
+        samples,
+        config,
+        manifest_path,
+        output_root,
+        *,
+        run_id=None,
+        resume=False,
+        should_stop=None,
+        on_progress=None,
     ):
         seen.update(
             samples=[(s.video_id, s.metadata) for s in samples],

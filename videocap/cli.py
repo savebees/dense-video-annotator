@@ -197,6 +197,7 @@ def _parser() -> argparse.ArgumentParser:
     ui.add_argument(
         "--open", action="store_true", dest="open_browser", help="Open the interface in a browser"
     )
+    ui.add_argument("--config", help="Default model/pipeline config shown in the New run form")
     return parser
 
 
@@ -279,7 +280,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "ui":
         from videocap.ui import serve
 
-        serve(args.host, args.port, runs_root=args.runs_root, open_browser=args.open_browser)
+        serve(
+            args.host,
+            args.port,
+            runs_root=args.runs_root,
+            open_browser=args.open_browser,
+            config_path=args.config,
+        )
         return 0
     raise AssertionError(f"unknown command: {args.command}")
 

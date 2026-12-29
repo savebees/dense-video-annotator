@@ -93,9 +93,15 @@ class QAStore:
 
 
 class AppState:
-    def __init__(self, runs_root: str | Path = "runs", qa_root: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        runs_root: str | Path = "runs",
+        qa_root: str | Path | None = None,
+        config_path: str | Path | None = None,
+    ) -> None:
         self.runs_root = Path(runs_root).expanduser().resolve()
         self.qa_root = Path(qa_root).expanduser().resolve() if qa_root else self.runs_root / "_qa"
+        self.config_path = Path(config_path).expanduser().resolve() if config_path else None
         self._subscribe_lock = threading.Lock()
         self._subscribers: list[threading.Event] = []
         self.jobs = JobManager(self.runs_root, on_change=self.notify)
@@ -176,7 +182,19 @@ def _make_wsgi(state: AppState) -> Callable[..., Any]:
                 return _serve_static(start_response, name)
 
             if method == "GET" and path == "/api/config/defaults":
-                return respond(200, _default_config_document())
+                return respond(200, _default_config_document(state.config_path))
+
+            if method == "GET" and path == "/api/config/source":
+                path_used = state.config_path
+                return respond(
+                    200,
+                    {
+                        "source": "(--config) " + str(path_used)
+                        if path_used
+                        else "package default",
+                        "path": str(path_used) if path_used else None,
+                    },
+                )
 
             if method == "POST" and path == "/api/config/validate":
                 document = _read_body(environ)
@@ -226,6 +244,13 @@ def _make_wsgi(state: AppState) -> Callable[..., Any]:
                 }
                 detail["qa_ready"] = state.browser.qa_ready(run_id, state.qa_dir)
                 detail["qa"] = _qa_status(state, run_id)
+                effective, revisions = state.browser.effective_annotations(run_id)
+                detail["annotations_original"] = detail["annotations"]
+                detail["annotations"] = effective
+                detail["revisions"] = {
+                    key: {"revision": val.get("revision"), "created_at": val.get("created_at")}
+                    for key, val in revisions.items()
+                }
                 return respond(200, detail)
 
             match = re.fullmatch(r"/api/runs/([^/]+)/media/([^/]+)", path)
@@ -280,6 +305,55 @@ def _make_wsgi(state: AppState) -> Callable[..., Any]:
                     )
                 return respond(200, {"annotations": annotations, "failures": failures})
 
+            match = re.fullmatch(r"/api/runs/([^/]+)/revisions", path)
+            if match and method == "GET":
+                _effective, revisions = state.browser.effective_annotations(match.group(1))
+                return respond(200, {"revisions": revisions})
+
+            match = re.fullmatch(r"/api/runs/([^/]+)/videos/([^/]+)/revisions", path)
+            if match and method == "PUT":
+                run_id = match.group(1)
+                video_id = unquote(match.group(2))
+                state.browser.run_detail(run_id)
+                body = _read_body(environ)
+                if not isinstance(body, dict):
+                    return respond(400, _error("JSON body must be an object"))
+                current, revisions = state.browser.effective_annotations(run_id)
+                original = next((r for r in current if r.get("video_id") == video_id), None)
+                pure = next(
+                    (
+                        r
+                        for r in state.browser.run_detail(run_id)["annotations"]
+                        if r["video_id"] == video_id
+                    ),
+                    None,
+                )
+                if pure is None:
+                    return respond(
+                        404, _error(f"no annotation for {video_id!r} in run {run_id}", 404)
+                    )
+                base = original or pure
+                captions = body.get("captions")
+                events = body.get("events")
+                if captions is None and events is None:
+                    return respond(400, _error("captions or events is required"))
+                candidate = {
+                    "schema_version": pure.get("schema_version", "videocap/v0.2"),
+                    "video_id": video_id,
+                    "duration_ms": pure["duration_ms"],
+                    "captions": dict(captions) if captions is not None else dict(base["captions"]),
+                    "events": list(events) if events is not None else list(base["events"]),
+                }
+                split = pure.get("split")
+                if isinstance(split, str) and split:
+                    candidate["split"] = split
+                try:
+                    saved = state.browser.save_revision(run_id, candidate)
+                except Exception as exc:
+                    return respond(400, _error(f"{type(exc).__name__}: {exc}"))
+                state.notify()
+                return respond(200, saved)
+
             if method == "POST" and path == "/api/jobs":
                 body = _read_body(environ)
                 if not isinstance(body, dict):
@@ -289,7 +363,7 @@ def _make_wsgi(state: AppState) -> Callable[..., Any]:
                     return respond(400, _error("manifest JSONL is required"))
                 config_document = body.get("config")
                 if config_document is None:
-                    config_document = _default_config_document()
+                    config_document = _default_config_document(state.config_path)
                 if not isinstance(config_document, dict):
                     return respond(400, _error("config must be an object"))
                 try:
@@ -312,6 +386,15 @@ def _make_wsgi(state: AppState) -> Callable[..., Any]:
                     job = state.jobs.get(match.group(1))
                 except KeyError:
                     return respond(404, _error("job not found", 404))
+                return respond(200, job)
+
+            match = re.fullmatch(r"/api/jobs/([^/]+)/cancel", path)
+            if match and method == "POST":
+                try:
+                    job = state.jobs.cancel(match.group(1))
+                except KeyError:
+                    return respond(404, _error("job not found", 404))
+                state.notify()
                 return respond(200, job)
 
             if method == "POST" and path == "/api/jobs/resume":
@@ -383,9 +466,13 @@ def _make_wsgi(state: AppState) -> Callable[..., Any]:
 
             match = re.fullmatch(r"/api/runs/([^/]+)/qa-report", path)
             if match and method == "GET":
-                report = _load_json(state.browser._dir(match.group(1)) / "qa-report.json")
+                state.browser._dir(match.group(1))
+                _selection, report_path = state.jobs.latest_qa_report(match.group(1))
+                report = _load_json(report_path) if report_path is not None else None
                 if report is None:
-                    return respond(404, _error("no QA report yet for this run", 404))
+                    return respond(
+                        404, _error("no QA report for the latest QA job of this run", 404)
+                    )
                 return respond(200, report)
 
             match = re.fullmatch(r"/api/runs/([^/]+)/qa-status", path)
@@ -426,8 +513,8 @@ def _make_wsgi(state: AppState) -> Callable[..., Any]:
 def _qa_status(state: AppState, run_id: str) -> dict[str, Any]:
     """Return the latest QA job, review report and rejected counts for a run."""
 
-    run_dir = state.browser._dir(run_id)
-    report = _load_json(run_dir / "qa-report.json")
+    selection, report_path = state.jobs.latest_qa_report(run_id)
+    report = _load_json(report_path) if report_path is not None else None
     jobs = [
         job
         for job in state.jobs.list_jobs()
@@ -442,6 +529,7 @@ def _qa_status(state: AppState, run_id: str) -> dict[str, Any]:
         "job": latest,
         "report": report,
         "report_url": f"/api/runs/{run_id}/qa-report" if report else None,
+        "report_kind": selection,
         "rejected_total": rejected_total,
     }
 
@@ -462,11 +550,23 @@ def _load_json(path: Path) -> dict[str, Any] | None:
     return parsed if isinstance(parsed, dict) else None
 
 
-def _default_config_document() -> dict[str, Any]:
-    """The example config bundled with the repository, if present, else a skeleton."""
+def _default_config_document(config_path: str | Path | None = None) -> dict[str, Any]:
+    """Return the effective default config: explicit file, package example, or skeleton."""
 
-    candidate = Path.cwd() / "configs" / "videocap.json"
-    document = _load_json(candidate)
+    if config_path:
+        document = _load_json(Path(config_path).expanduser())
+        if document is None:
+            raise ValueError(f"default config could not be read: {config_path}")
+        return document
+    from importlib.resources import files
+
+    try:
+        resource = files("videocap").joinpath("default_config.json")
+        if resource.is_file():
+            return json.loads(resource.read_text(encoding="utf-8"))
+    except (FileNotFoundError, OSError, ValueError):
+        pass
+    document = _load_json(Path(__file__).resolve().parents[1] / "configs" / "videocap.json")
     if document is not None:
         return document
     return {
@@ -480,18 +580,13 @@ def _default_config_document() -> dict[str, Any]:
             "base_url": "https://api.siliconflow.cn/v1",
             "api_key_env": "SILICONFLOW_API_KEY",
             "model": "Qwen/Qwen3-VL-32B-Instruct",
-            "frame_height": 460,
             "timeout_sec": 300,
-            "max_retries": 2,
-            "max_parse_retries": 2,
         },
         "llm": {
             "base_url": "https://vyceai.com/v1",
             "api_key_env": "VYCE_API_KEY",
             "model": "gpt-5.6-luna",
             "timeout_sec": 300,
-            "max_retries": 2,
-            "max_parse_retries": 2,
         },
     }
 
@@ -561,8 +656,9 @@ def make_server(
     *,
     runs_root: str | Path = "runs",
     qa_root: str | Path | None = None,
+    config_path: str | Path | None = None,
 ) -> ThreadingHTTPServer:
-    state = AppState(runs_root, qa_root)
+    state = AppState(runs_root, qa_root, config_path=config_path)
     app = _make_wsgi(state)
     server = ThreadingHTTPServer((host, port), partial(_Handler, app))  # type: ignore[arg-type]
     server.state = state  # type: ignore[attr-defined]
@@ -618,6 +714,9 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         self._dispatch()
 
+    def do_PUT(self) -> None:  # noqa: N802
+        self._dispatch()
+
     def _dispatch(self) -> None:
         environ = {
             "REQUEST_METHOD": self.command,
@@ -658,8 +757,9 @@ def serve(
     *,
     runs_root: str | Path = "runs",
     open_browser: bool = False,
+    config_path: str | Path | None = None,
 ) -> None:
-    server = make_server(host, port, runs_root=runs_root)
+    server = make_server(host, port, runs_root=runs_root, config_path=config_path)
     url_host = "127.0.0.1" if host in {"0.0.0.0", ""} else host
     url = f"http://{url_host}:{server.server_address[1]}"
     print(f"VideoCap UI running at {url} (press Ctrl+C to stop)", flush=True)

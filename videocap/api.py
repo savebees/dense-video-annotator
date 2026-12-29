@@ -9,7 +9,7 @@ dicts and paths, and raise the same exceptions as the lower-level modules.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -103,6 +103,7 @@ def run_pipeline(
     resume: bool = False,
     split: str | None = None,
     verify_durations: bool = True,
+    should_stop: Callable[[], bool] | None = None,
 ) -> RunHandle:
     """Annotation entry point with the same behaviour as ``videocap run``."""
 
@@ -123,6 +124,7 @@ def run_pipeline(
         output_root,
         run_id=run_id,
         resume=resume,
+        should_stop=should_stop,
     )
     return RunHandle(result.run_dir, result.summary)
 
@@ -163,6 +165,7 @@ def generate_qa(
     resume: bool = False,
     review_config: Config | str | Path | None = None,
     max_batch_failures: int | None = None,
+    should_stop: Callable[[], bool] | None = None,
 ) -> QARunResult:
     """QA entry point with the same behaviour as ``videocap qa``."""
 
@@ -185,6 +188,7 @@ def generate_qa(
         resume=resume,
         max_batch_failures=max_batch_failures,
         review_llm=review_llm,
+        should_stop=should_stop,
     )
 
 

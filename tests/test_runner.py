@@ -48,6 +48,7 @@ def test_runner_writes_compact_reproducibility_artifacts(tmp_path):
         "manifest.json",
         "stages",
         "summary.json",
+        "progress.json",
     }
     resolved = json.loads((result.run_dir / "config.json").read_text(encoding="utf-8"))
     assert resolved["vlm"]["api_key_env"] == "VLM_KEY"

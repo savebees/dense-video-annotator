@@ -69,3 +69,11 @@ footer { text-align:center; color:var(--muted); font-size:12px; padding:10px 0 2
 .hintrow { display:flex; gap:8px; align-items:center; }
 details.builder { margin-top:4px; border-top:1px dashed var(--line); padding-top:4px; }
 details.builder textarea { width:100%; margin:4px 0; }
+
+.progress-line { font-size:12px; color:#4a5a7a; margin-top:4px; }
+.badge.cancelled { background:#eef1f8; color:#475569; }
+.rev-actions { display:flex; gap:8px; flex-wrap:wrap; margin:8px 0; align-items:center; }
+.event textarea { width:100%; font:12px/1.4 -apple-system,sans-serif; border:1px solid var(--line); border-radius:5px; padding:5px; margin-top:4px; min-height:44px; }
+.event input.et { width:88px; font:12px ui-monospace,Menlo,monospace; margin-left:4px; }
+.rev-tag { font-size:11px; background:#e0f5e9; color:var(--ok); border-radius:999px; padding:1px 8px; margin-left:6px; }
+.qa-empty { color:var(--muted); padding:6px 0; }

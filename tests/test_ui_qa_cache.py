@@ -101,7 +101,14 @@ def test_resuming_a_run_that_is_already_running_is_refused(tmp_path, monkeypatch
     calls = []
 
     def slow_pipeline(
-        manifest_path, config, output_root, run_id, split, verify_durations, resume=False
+        manifest_path,
+        config,
+        output_root,
+        run_id,
+        split,
+        verify_durations,
+        resume=False,
+        should_stop=None,
     ):
         calls.append(resume)
         run_dir = __import__("pathlib").Path(output_root) / run_id
@@ -152,6 +159,7 @@ def test_qa_generation_job_runs_in_background_and_records_report(tmp_path, monke
         resume=False,
         review_config=None,
         max_batch_failures=None,
+        should_stop=None,
     ):
         from videocap.qa_runner import QARunResult
 
@@ -160,6 +168,7 @@ def test_qa_generation_job_runs_in_background_and_records_report(tmp_path, monke
         report_path = None
         if report is not None:
             report_path = __import__("pathlib").Path(report)
+            report_path.parent.mkdir(parents=True, exist_ok=True)
             report_path.write_text(
                 json.dumps(
                     {

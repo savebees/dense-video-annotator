@@ -179,7 +179,14 @@ def test_job_runs_in_background_and_run_becomes_visible(tmp_path, monkeypatch):
     job_id_holder = {}
 
     def fake_run_pipeline(
-        manifest_path, config, output_root, run_id, split, verify_durations, resume=False
+        manifest_path,
+        config,
+        output_root,
+        run_id,
+        split,
+        verify_durations,
+        resume=False,
+        should_stop=None,
     ):
         from videocap.api import RunHandle
 

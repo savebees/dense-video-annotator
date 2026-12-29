@@ -50,7 +50,8 @@ A local web workbench lists runs, starts new annotation jobs, shows live progres
 failures, and lets you play each video beside its event timeline, captions and QA records.
 Jobs are ordinary run directories, so the CLI can resume or export them at any time. The QA tab
 can also start LLM question generation and LLM answer review jobs and shows the review report.
-See [docs/ui.md](docs/ui.md) for the API and details.
+Jobs can be cancelled and resumed, and captions or event boundaries can be revised in place
+(with the original annotation kept). See [docs/ui.md](docs/ui.md) for the API and details.
 
 ## 🧭 How it works
 

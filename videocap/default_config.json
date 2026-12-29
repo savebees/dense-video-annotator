@@ -1,0 +1,27 @@
+{
+  "pipeline": {
+    "window_ms": 24000,
+    "overlap_ms": 2000,
+    "evidence_frames": 8,
+    "output_name": "annotations.jsonl"
+  },
+  "vlm": {
+    "base_url": "https://api.siliconflow.cn/v1",
+    "api_key_env": "SILICONFLOW_API_KEY",
+    "model": "Qwen/Qwen3-VL-32B-Instruct",
+    "frame_height": 460,
+    "timeout_sec": 300,
+    "max_retries": 2,
+    "max_parse_retries": 2,
+    "max_tokens": 1500
+  },
+  "llm": {
+    "base_url": "https://vyceai.com/v1",
+    "api_key_env": "VYCE_API_KEY",
+    "model": "gpt-5.6-luna",
+    "timeout_sec": 300,
+    "max_retries": 2,
+    "max_parse_retries": 2,
+    "max_tokens": 2500
+  }
+}

@@ -1,7 +1,7 @@
 (() => {
   "use strict";
   const state = { runs: [], selectedRun: null, detail: null, selectedVideo: null, activeTab: "events", qa: null, filter: "", qaStatus: null, qaReport: null, qaJobPolling: false };
-  const STATUS_LABELS = { queued: "queued", running: "running", completed: "completed", done_with_failures: "partly failed", failed: "failed", interrupted: "interrupted", partial: "partial" };
+  const STATUS_LABELS = { queued: "queued", running: "running", completed: "completed", done_with_failures: "partly failed", failed: "failed", interrupted: "interrupted", partial: "partial", cancelled: "cancelled" };
   const liveRefresh = { timer: null };
 
   const $ = (id) => document.getElementById(id);
@@ -75,10 +75,30 @@
         <div class="row"><span class="runid" title="${esc(run.run_id)}">${esc(run.run_id)}</span><span class="badge ${esc(status)}" title="${esc(status)}">${esc(statusLabel)}</span></div>
         <div class="muted" style="margin-top:4px">${run.succeeded || 0}/${run.videos || 0} done${run.failed ? ` · ${run.failed} failed` : ""}${live.progress && live.progress.current_video ? ` · now: ${esc(live.progress.current_video)}` : ""}</div>
         <div class="bar"><i style="width:${Math.min(100, Math.round(done / total * 100))}%"></i></div>
-        <div class="muted" style="margin-top:6px">${run.duration_sec != null ? `took ${fmtSec(run.duration_sec)} · ` : ""}${esc((run.created_at || "").slice(0, 19).replace("T", " "))}</div>`;
+        ${live.progress && live.progress.stage ? `<div class="progress-line">stage: ${esc(live.progress.stage)}${live.progress.stage_details && live.progress.stage_details.total ? ` (${live.progress.stage_details.done || 0}/${live.progress.stage_details.total})` : ""}</div>` : ""}
+        <div class="muted" style="margin-top:6px">${run.duration_sec != null ? `took ${fmtSec(run.duration_sec)} · ` : ""}${esc((run.created_at || "").slice(0, 19).replace("T", " "))}</div>
+        ${live.job_id && ["queued", "running"].includes(live.status) ? `<div class="actions" style="margin-top:6px"><button class="ghost small cancel-btn" data-job="${esc(live.job_id)}">Cancel</button></div>` : ""}`;
       card.onclick = () => selectRun(run.run_id);
       host.appendChild(card);
     }
+    host.querySelectorAll(".cancel-btn").forEach((btn) => {
+      btn.onclick = async (event) => {
+        event.stopPropagation();
+        btn.disabled = true;
+        try { await api(`/api/jobs/${encodeURIComponent(btn.dataset.job)}/cancel`, { method: "POST" }); toast("Cancellation requested"); await loadRuns(true); }
+        catch (error) { toast(error.message); btn.disabled = false; }
+      };
+    });
+  }
+
+  async function resumeInterrupted() {
+    if (!state.selectedRun) return;
+    try {
+      const job = await api("/api/jobs/resume", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ run_id: state.selectedRun }) });
+      toast(`Resuming ${job.run_id}`);
+      await loadRuns(true);
+      pollJob(job.job_id);
+    } catch (error) { toast(error.message); }
   }
 
   async function selectRun(runId, opts = {}) {
@@ -107,13 +127,16 @@
   function renderRunDetail() {
     const d = state.detail, s = d.summary || {};
     const total = s.videos ?? d.dataset.videos ?? (d.annotations.length + d.failures.length);
-    $("run-meta").textContent = `${total} videos · created ${esc(d.dataset.manifest || "")} · sha ${esc((d.dataset.sha256 || "").slice(0, 10))}`;
+    const revs = d.revisions ? Object.keys(d.revisions).length : 0;
+    $("run-meta").textContent = `${total} videos · created ${esc(d.dataset.manifest || "")} · sha ${esc((d.dataset.sha256 || "").slice(0, 10))}${revs ? ` · ${revs} human revision(s)` : ""}`;
     $("run-summary").innerHTML = `
       <div class="stat"><b>${s.succeeded ?? d.annotations.length}</b><span>succeeded</span></div>
       <div class="stat"><b>${s.failed ?? d.failures.length}</b><span>failed</span></div>
       <div class="stat"><b>${total}</b><span>videos</span></div>
       <div class="stat"><b>${s.duration_sec != null ? fmtSec(s.duration_sec) : "…"}</b><span>duration</span></div>`;
-    $("rerun").hidden = !(state.runs.find((r) => r.run_id === d.run_id)?.job) && !d.failures.length;
+    const runState = state.runs.find((r) => r.run_id === d.run_id);
+    $("rerun").hidden = !(runState && runState.job) && !d.failures.length;
+    $("rerun").textContent = runState && runState.job && runState.job.status === "cancelled" ? "Continue interrupted run" : "Retry failed videos";
     renderFailures();
     renderVideoList();
   }
@@ -160,9 +183,15 @@
         <div class="etime">${esc(event.event_id)} · ${fmtTime(event.start_ms)} – ${fmtTime(event.end_ms)} <span class="muted">(${event.start_ms}–${event.end_ms} ms · frames ${esc((event.evidence_frames_ms || []).join(", "))})</span></div>
         <div>${esc(event.caption)}</div>
       </div>`).join("");
+    const isRevised = state.detail.revisions && state.detail.revisions[videoId];
     host.innerHTML = `
       ${media}
       <div class="timeline">${segments}</div>
+      <div class="rev-actions">
+        ${isRevised ? `<span class="rev-tag">human revision r${esc(isRevised.revision)}</span>` : ""}
+        <button id="edit-record" class="ghost small">Edit captions / events</button>
+        <span class="muted" id="edit-hint">Original annotations.jsonl is never overwritten.</span>
+      </div>
       <div class="tabs">
         <div class="tab ${state.activeTab === "events" ? "active" : ""}" data-tab="events">Events (${events.length})</div>
         <div class="tab ${state.activeTab === "captions" ? "active" : ""}" data-tab="captions">Captions (5)</div>
@@ -188,6 +217,8 @@
     host.querySelectorAll(".tab").forEach((tab) => {
       tab.onclick = () => { state.activeTab = tab.dataset.tab; renderVideo(); };
     });
+    const editBtn = $("edit-record");
+    if (editBtn) editBtn.onclick = () => openEditor(record, videoId);
     const body = $("tab-body");
     if (state.activeTab === "events") body.innerHTML = eventList || '<div class="empty">No events</div>';
     else if (state.activeTab === "captions") body.innerHTML = captions;
@@ -230,7 +261,8 @@
       const entries = report.videos || [];
       const rejected = entries.reduce((sum, v) => sum + (v.rejected_total || 0), 0);
       const summary = report.review_summary && report.review_summary.by_model ? Object.entries(report.review_summary.by_model).map(([model, counts]) => `${esc(model)}: ${counts.supported} supported, ${counts.unsupported} unsupported, ${counts.uncertain} uncertain`).join(" · ") : "";
-      reportHtml = `<div class="qa-summary">Report: ${entries.length} videos · rejected items ${rejected}${summary ? ` · LLM review — ${summary}` : ""}</div>`;
+      const kind = status.report_kind || (report.review_summary ? "reviewed" : "unreviewed");
+      reportHtml = `<div class="qa-summary">Report (${esc(kind)}): ${entries.length} videos · rejected items ${rejected}${summary ? ` · LLM review — ${summary}` : " · no LLM review in latest job"}</div>`;
     }
     const toolbar = `<div class="qa-toolbar">
       <label class="hint">Questions per video <input id="qa-count" type="number" min="1" max="20" value="4" style="width:64px;margin:0 4px"></label>
@@ -347,6 +379,36 @@
     } catch (error) { msg.textContent = error.message; }
   }
 
+  function openEditor(record, videoId) {
+    const body = $("tab-body");
+    const caps = record.captions || {};
+    const capHtml = Object.entries(caps).map(([key, value]) => `<div class="cap"><h4>${esc(key)}</h4><textarea data-cap="${esc(key)}" rows="2">${esc(value)}</textarea></div>`).join("");
+    const events = record.events || [];
+    const evHtml = events.map((event, index) => `<div class="event" data-ei="${index}">
+        <div class="etime">${esc(event.event_id)} · <input class="et" data-start="${index}" type="number" value="${event.start_ms}" min="0"> – <input class="et" data-end="${index}" type="number" value="${event.end_ms}" min="1"> ms</div>
+        <textarea data-ecap="${index}" rows="2">${esc(event.caption)}</textarea>
+      </div>`).join("");
+    body.innerHTML = `<div class="rev-actions"><button id="save-revision" class="primary small">Save revision</button><button id="cancel-revision" class="ghost small">Cancel</button><span class="msg" id="rev-msg"></span></div>${capHtml}${evHtml}`;
+    $("cancel-revision").onclick = () => { state.activeTab = "events"; renderVideo(); };
+    $("save-revision").onclick = async () => {
+      const msg = $("rev-msg"); msg.textContent = "";
+      const captions = {};
+      body.querySelectorAll("[data-cap]").forEach((el) => { captions[el.dataset.cap] = el.value.trim(); });
+      const updatedEvents = events.map((event, index) => ({
+        ...event,
+        start_ms: parseInt(body.querySelector(`[data-start="${index}"]`).value, 10),
+        end_ms: parseInt(body.querySelector(`[data-end="${index}"]`).value, 10),
+        caption: body.querySelector(`[data-ecap="${index}"]`).value.trim(),
+      }));
+      try {
+        await api(`/api/runs/${encodeURIComponent(state.selectedRun)}/videos/${encodeURIComponent(videoId)}/revisions`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ captions, events: updatedEvents }) });
+        toast("Revision saved");
+        await selectRun(state.selectedRun, { silent: true });
+        state.activeTab = "events"; renderVideo();
+      } catch (error) { msg.textContent = error.message; }
+    };
+  }
+
   async function init() {
     try { const data = await api("/api/config/defaults"); $("config").value = JSON.stringify(data, null, 2); }
     catch { $("config").value = "{}"; }
@@ -367,11 +429,7 @@
     };
     $("export-json").onclick = () => { if (state.selectedRun) window.location = `/api/runs/${encodeURIComponent(state.selectedRun)}/export?format=json`; };
     $("export-csv").onclick = () => { if (state.selectedRun) window.location = `/api/runs/${encodeURIComponent(state.selectedRun)}/export?format=csv`; };
-    $("rerun").onclick = async () => {
-      if (!state.selectedRun) return;
-      try { const job = await api("/api/jobs/resume", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ run_id: state.selectedRun }) }); toast(`Resuming ${job.run_id}`); pollJob(job.job_id); }
-      catch (error) { toast(error.message); }
-    };
+    $("rerun").onclick = resumeInterrupted;
     await loadRuns();
     connectEvents();
   }

@@ -7,7 +7,7 @@ import json
 import subprocess
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -129,6 +129,8 @@ def run(
     *,
     run_id: str | None = None,
     resume: bool = False,
+    should_stop: Callable[[], bool] | None = None,
+    on_progress: Callable[[dict[str, Any]], None] | None = None,
 ) -> RunResult:
     if resume and run_id is None:
         raise ValueError("resume requires an explicit run_id")
@@ -190,6 +192,22 @@ def run(
 
     started = time.perf_counter()
     failures: dict[str, Mapping[str, Any]] = {}
+    progress_document: dict[str, Any] = {
+        "run_id": resolved_id,
+        "videos": len(samples),
+        "succeeded": len(completed),
+        "failed": len(failures),
+        "phase": "running",
+    }
+
+    def write_progress() -> None:
+        if on_progress is not None:
+            on_progress(dict(progress_document))
+        atomic_write_json(run_dir / "progress.json", progress_document)
+
+    def set_progress(**fields: Any) -> None:
+        progress_document.update(fields)
+        write_progress()
 
     def write_results() -> None:
         atomic_write_jsonl(
@@ -201,12 +219,35 @@ def run(
             (failures[sample.video_id] for sample in samples if sample.video_id in failures),
         )
 
+    # Expose stage transitions from the pipeline through progress.json for the UI.
+    def stage_hook(stage: str, details: Mapping[str, Any]) -> None:
+        set_progress(
+            stage=stage,
+            current_video=details.get("video_id", progress_document.get("current_video")),
+            stage_details=dict(details),
+        )
+
+    if hasattr(pipeline, "progress_hook"):
+        pipeline.progress_hook = stage_hook
+    cancelled = False
+    set_progress(phase="running", stage="starting", current_video=None)
     for sample in samples:
         if sample.video_id in completed:
             continue
+        if should_stop is not None and should_stop():
+            cancelled = True
+            break
         sample_dir = stages_dir / sample.video_id
         if sample_dir.exists():
             _archive_stage_dir(run_dir, sample_dir)
+        set_progress(
+            current_video=sample.video_id,
+            stage="video_start",
+            stage_details={},
+            videos=len(samples),
+            succeeded=len(completed),
+            failed=len(failures),
+        )
         try:
             record = pipeline.process(sample, sample_dir)
             completed[sample.video_id] = record
@@ -216,6 +257,9 @@ def run(
             failures[sample.video_id] = failure
             sample_dir.mkdir(parents=True, exist_ok=True)
             atomic_write_json(sample_dir / "failure.json", failure)
+        set_progress(
+            succeeded=len(completed), failed=len(failures), stage="video_done", stage_details={}
+        )
         write_results()
 
     write_results()
@@ -231,6 +275,9 @@ def run(
         "duration_sec": round(time.perf_counter() - started, 3),
         "failures": failure_summary,
     }
+    if cancelled:
+        summary["interrupted"] = True
+    set_progress(phase="cancelled" if cancelled else "done", stage="done", current_video=None)
     atomic_write_json(run_dir / "summary.json", summary)
     return RunResult(run_dir, summary)
 

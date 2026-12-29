@@ -6,7 +6,7 @@ import hashlib
 import json
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -95,6 +95,7 @@ def run_qa(
     resume: bool = False,
     max_batch_failures: int | None = None,
     review_llm: LLM | None = None,
+    should_stop: Callable[[], bool] | None = None,
 ) -> QARunResult:
     """Build QA for every annotation, saving progress after each video.
 
@@ -275,6 +276,9 @@ def run_qa(
     stopped_early = False
     interrupted = False
     for record in records:
+        if should_stop is not None and should_stop():
+            interrupted = True
+            break
         video_id = str(record["video_id"])
         existing_document = documents_by_id.get(video_id)
         if existing_document is not None and (
