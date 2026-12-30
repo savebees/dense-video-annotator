@@ -220,6 +220,18 @@ def _parser() -> argparse.ArgumentParser:
     providers.add_argument(
         "--output", help="Write the preset config JSON to this path (use with --config)"
     )
+    providers.add_argument(
+        "--check",
+        action="store_true",
+        help=(
+            "Check a config: key env, endpoint reachability and model availability (no token spend)"
+        ),
+    )
+    doctor = subcommands.add_parser(
+        "doctor",
+        help="Check configured VLM/LLM endpoints and key env variables without token spend",
+    )
+    doctor.add_argument("--config", required=True, help="Config JSON to check")
     return parser
 
 
@@ -302,6 +314,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "providers":
         from videocap.providers import get_preset, preset_table
 
+        if args.check:
+            if args.config:
+                cfg = Config.from_dict(get_preset(args.config).config_document())
+            elif args.output:
+                cfg = Config.load(args.output)
+            else:
+                raise ValueError("--check requires --config NAME or --output FILE")
+            _run_doctor(cfg)
+            return 0
         if args.config:
             preset = get_preset(args.config)
             output = args.output or f"configs/{preset.name}.json"
@@ -318,6 +339,9 @@ def main(argv: list[str] | None = None) -> int:
             models = f"{item['vlm_model']} / {item['llm_model']}  [{item['vlm_api_key_env']}]"
             print(f"{label}  {models}")
         return 0
+    if args.command == "doctor":
+        _run_doctor(Config.load(args.config))
+        return 0
     if args.command == "ui":
         from videocap.ui import serve
 
@@ -332,6 +356,37 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
     raise AssertionError(f"unknown command: {args.command}")
+
+
+def _run_doctor(cfg: Config) -> None:
+    from videocap.providers import doctor_model, find_literal_secrets, validate_provider_fields
+
+    for path in find_literal_secrets(cfg):
+        print(f"WARN: literal secret found at {path}")
+    for warning in validate_provider_fields(cfg):
+        print(f"WARN: {warning}")
+    failures = 0
+    for role, model in (("vlm", cfg.vlm), ("llm", cfg.llm)):
+        result = doctor_model(role, model)
+        status = result["status"]
+        icon = "OK  " if status == "ok" else "FAIL"
+        if status != "ok":
+            failures += 1
+        print(
+            f"{icon} {role}: model={result['model']} kind={result['kind']} "
+            f"key_env={result['api_key_env']} key_set={result['key_set']} status={status}"
+        )
+        print(f"     {result.get('detail', '')}")
+        if result.get("served_models"):
+            print("     served: " + ", ".join(result["served_models"][:8]))
+        if status == "model_missing" and result["kind"] == "local":
+            if "ollama" in model.base_url:
+                print(f"     fix: ollama pull {model.model}")
+            elif "8000" in model.base_url:
+                print(f"     fix: vllm serve {model.model} --port 8000")
+    print("doctor summary:", "all checks passed" if not failures else f"{failures} check(s) failed")
+    if failures:
+        raise SystemExit(1)
 
 
 __all__ = ["main"]

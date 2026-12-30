@@ -130,11 +130,21 @@ class Config:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> Config:
-        return cls(
+        from videocap.providers import find_literal_secrets
+
+        config = cls(
             pipeline=PipelineConfig.from_dict(data.get("pipeline", {})),
             vlm=VLMConfig.from_dict(data["vlm"]),
             llm=ModelConfig.from_dict(data["llm"]),
         )
+        secret_paths = find_literal_secrets(config)
+        if secret_paths:
+            raise ValueError(
+                "configuration appears to contain literal API key material at "
+                + ", ".join(secret_paths)
+                + "; store keys in environment variables and set api_key_env to the variable name"
+            )
+        return config
 
     @classmethod
     def load(cls, path: str | Path) -> Config:

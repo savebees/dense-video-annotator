@@ -8,6 +8,7 @@ stored in presets.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -157,15 +158,18 @@ _PRESETS: tuple[ProviderPreset, ...] = (
     ),
     ProviderPreset(
         name="mistral",
-        label="Mistral (Pixtral vision + Mistral Small)",
+        label="Mistral (Mistral Small 4 vision + Mistral Small)",
         kind="cloud",
         vlm_base_url="https://api.mistral.ai/v1",
         vlm_api_key_env="MISTRAL_API_KEY",
-        vlm_model="pixtral-12b-2409",
+        vlm_model="mistral-small-latest",
         llm_base_url="https://api.mistral.ai/v1",
         llm_api_key_env="MISTRAL_API_KEY",
         llm_model="mistral-small-latest",
-        notes="Check the current model list at console.mistral.ai.",
+        notes=(
+            "Mistral Small 4 accepts text and image inputs; "
+            "pixtral-12b-2409 is retired since 2025-12-31."
+        ),
     ),
     ProviderPreset(
         name="together",
@@ -208,6 +212,37 @@ _PRESETS: tuple[ProviderPreset, ...] = (
 PRESETS: dict[str, ProviderPreset] = {preset.name: preset for preset in _PRESETS}
 LOCAL_API_KEY_ENVS = {"LOCAL_API_KEY"}
 
+# Common API-key shapes that should never be pasted into config values (env var names are
+# plain identifiers such as ZHIPU_API_KEY, so these patterns never match legitimate configs).
+_SECRET_PATTERNS = (
+    re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"),  # OpenAI / DeepSeek / many gateways
+    re.compile(r"\b[0-9a-f]{32}\.[A-Za-z0-9_-]{16,}\b"),  # Zhipu GLM key format
+    re.compile(r"\bAIza[0-9A-Za-z_-]{30,}\b"),  # Google API key
+    re.compile(r"\b(?:gsk_|xai-|hf_|tvly-)[A-Za-z0-9_-]{16,}\b"),
+    re.compile(r"(?i)bearer\s+[A-Za-z0-9._-]{20,}"),
+)
+
+
+def looks_like_secret(value: str) -> bool:
+    """Heuristic detection of literal API-key material in a configuration value."""
+
+    return any(pattern.search(value) for pattern in _SECRET_PATTERNS)
+
+
+def find_literal_secrets(config: Config) -> list[str]:
+    """Return dotted paths of config fields that appear to embed a literal secret."""
+
+    found: list[str] = []
+    for role, model in (("vlm", config.vlm), ("llm", config.llm)):
+        if looks_like_secret(model.api_key_env):
+            found.append(f"{role}.api_key_env")
+        if looks_like_secret(model.base_url):
+            found.append(f"{role}.base_url")
+        for key, value in model.extra_body.items():
+            if isinstance(value, str) and looks_like_secret(value):
+                found.append(f"{role}.extra_body.{key}")
+    return found
+
 
 def list_presets() -> list[ProviderPreset]:
     return list(_PRESETS)
@@ -235,19 +270,38 @@ def preset_table() -> list[dict[str, Any]]:
             "llm_api_key_env": preset.llm_api_key_env,
             "llm_model": preset.llm_model,
             "notes": preset.notes,
-            "needs_key": preset.vlm_api_key_env not in LOCAL_API_KEY_ENVS,
+            "vlm_needs_key": preset.vlm_api_key_env not in LOCAL_API_KEY_ENVS
+            and not is_local_endpoint(preset.vlm_base_url),
+            "llm_needs_key": preset.llm_api_key_env not in LOCAL_API_KEY_ENVS
+            and not is_local_endpoint(preset.llm_base_url),
+            "needs_key": (
+                (
+                    preset.vlm_api_key_env not in LOCAL_API_KEY_ENVS
+                    and not is_local_endpoint(preset.vlm_base_url)
+                )
+                or (
+                    preset.llm_api_key_env not in LOCAL_API_KEY_ENVS
+                    and not is_local_endpoint(preset.llm_base_url)
+                )
+            ),
         }
         for preset in _PRESETS
     ]
 
 
-def is_local_model(config: ModelConfig) -> bool:
-    """True when the endpoint points at localhost/loopback or a local runtime default."""
+def is_local_endpoint(base_url: str) -> bool:
+    """True when ``base_url`` points at a loopback host."""
 
     from urllib.parse import urlparse
 
-    host = urlparse(config.base_url).hostname or ""
-    return host in {"127.0.0.1", "localhost", "::1"} or config.api_key_env in LOCAL_API_KEY_ENVS
+    host = (urlparse(base_url).hostname or "").lower()
+    return host in {"127.0.0.1", "localhost", "::1"}
+
+
+def is_local_model(config: ModelConfig) -> bool:
+    """True when the endpoint points at localhost/loopback (the authoritative signal)."""
+
+    return is_local_endpoint(config.base_url)
 
 
 def resolve_api_key(api_key_env: str, *, local: bool = False) -> str:
@@ -260,6 +314,11 @@ def resolve_api_key(api_key_env: str, *, local: bool = False) -> str:
         return value
     if local:
         return os.getenv("VIDEOCAP_LOCAL_API_KEY") or "local"
+    if api_key_env in LOCAL_API_KEY_ENVS:
+        raise RuntimeError(
+            f"{api_key_env} is the placeholder used for local endpoints; the configured "
+            "base_url is remote, so set the provider's real API key environment variable"
+        )
     raise RuntimeError(f"missing API key environment variable: {api_key_env}")
 
 
@@ -272,7 +331,7 @@ def preset_config(name: str) -> Config:
 
 
 def validate_provider_fields(config: Config) -> list[str]:
-    """Return non-fatal warnings for likely misconfigurations (wrong env, local host)."""
+    """Return non-fatal warnings for likely misconfigurations (wrong env, old models)."""
 
     warnings: list[str] = []
     for role, model in (("vlm", config.vlm), ("llm", config.llm)):
@@ -281,7 +340,91 @@ def validate_provider_fields(config: Config) -> list[str]:
                 f"{role}: local endpoint {model.base_url} is configured with API key env "
                 f"{model.api_key_env}; if the server needs no key, set api_key_env to LOCAL_API_KEY"
             )
+        if model.api_key_env in LOCAL_API_KEY_ENVS and not is_local_model(model):
+            warnings.append(
+                f"{role}: {model.api_key_env} is the local-endpoint placeholder but "
+                f"{model.base_url} is remote; set a real provider key environment variable"
+            )
     return warnings
+
+
+def doctor_model(
+    role: str,
+    model: ModelConfig,
+    *,
+    timeout_sec: float = 10.0,
+) -> dict[str, Any]:
+    """Check one model endpoint without spending tokens.
+
+    Cloud endpoints: report whether the key env is set and whether the provider is reachable
+    via ``GET {base_url}/models`` (some gateways require auth there; 401/403 with a key set
+    means the endpoint answered but the key was rejected). Local endpoints: list served model
+    ids and say whether the configured model appears among them.
+    """
+
+    import json
+    import os
+    import urllib.error
+    import urllib.request
+
+    result: dict[str, Any] = {
+        "role": role,
+        "model": model.model,
+        "base_url": model.base_url,
+        "api_key_env": model.api_key_env,
+        "kind": "local" if is_local_model(model) else "cloud",
+    }
+    key = os.getenv(model.api_key_env)
+    result["key_set"] = bool(key)
+    if is_local_model(model) and not key:
+        key = os.getenv("VIDEOCAP_LOCAL_API_KEY") or "local"
+    if not is_local_model(model) and not key:
+        result["status"] = "missing_key"
+        result["detail"] = f"environment variable {model.api_key_env} is not set"
+        return result
+    url = model.base_url.rstrip("/") + "/models"
+    headers = {"Accept": "application/json"}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    request = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout_sec) as response:
+            body = response.read().decode("utf-8", "ignore")
+        ids: list[str] = []
+        try:
+            payload = json.loads(body)
+            ids = [
+                str(item.get("id")) for item in payload.get("data", []) if isinstance(item, dict)
+            ]
+        except (ValueError, AttributeError):
+            pass
+        result["served_models"] = ids[:50]
+        if is_local_model(model):
+            if ids and model.model not in ids:
+                result["status"] = "model_missing"
+                result["detail"] = (
+                    f"endpoint is up but {model.model!r} is not served; pull/load it first"
+                )
+            else:
+                result["status"] = "ok"
+                result["detail"] = "local endpoint reachable"
+        else:
+            if ids and model.model not in ids:
+                result["status"] = "model_missing"
+                result["detail"] = (
+                    "key accepted and endpoint reachable, but model "
+                    f"{model.model!r} is not in the /models list"
+                )
+            else:
+                result["status"] = "ok"
+                result["detail"] = "key accepted and endpoint reachable"
+    except urllib.error.HTTPError as exc:
+        result["status"] = "auth_failed" if exc.code in (401, 403) else f"http_{exc.code}"
+        result["detail"] = f"endpoint answered HTTP {exc.code}"
+    except Exception as exc:  # connection refused, DNS, timeout
+        result["status"] = "unreachable"
+        result["detail"] = f"{type(exc).__name__}: {exc}"[:300]
+    return result
 
 
 __all__ = [

@@ -35,6 +35,41 @@ class EmptyResponseError(RuntimeError):
     """The model returned no visible content."""
 
 
+class ModelRequestError(RuntimeError):
+    """A provider refused the request; the message names the env var and likely cause."""
+
+
+def _friendly_provider_error(
+    exc: Exception, *, model: str, base_url: str, api_key_env: str, role: str
+) -> Exception:
+    """Translate 401/403/404 provider errors into actionable messages for the user."""
+
+    from openai import AuthenticationError, NotFoundError, PermissionDeniedError
+
+    status = getattr(exc, "status_code", None)
+    if status not in {401, 403, 404} and not isinstance(
+        exc, (AuthenticationError, PermissionDeniedError, NotFoundError)
+    ):
+        return exc
+    hint: list[str] = []
+    if status == 401 or isinstance(exc, AuthenticationError):
+        hint.append(
+            f"{api_key_env} was rejected by the endpoint {base_url} (HTTP 401). "
+            "Check that the key is valid/not expired and belongs to this provider."
+        )
+    elif status == 403 or isinstance(exc, PermissionDeniedError):
+        hint.append(
+            f"{api_key_env} is not allowed to call {base_url} (HTTP 403): check quota/permissions."
+        )
+    elif status == 404 or isinstance(exc, NotFoundError):
+        hint.append(
+            f"{base_url} answered HTTP 404 for model {model!r}: check base_url and model id "
+            f"for this provider (or that the model is enabled for {api_key_env})."
+        )
+    hint.append(f"role={role} model={model!r} key_env={api_key_env} base_url={base_url}")
+    return ModelRequestError(" ".join(hint))
+
+
 _PARSE_RETRY_MESSAGE = (
     "Your previous response could not be parsed: {error}\n"
     "Return a corrected response that follows the requested format exactly, "
@@ -48,6 +83,9 @@ class ChatClient:
 
         api_key = resolve_api_key(config.api_key_env, local=is_local_model(config))
         self.model = config.model
+        self.base_url = config.base_url
+        self.api_key_env = config.api_key_env
+        self.role = "llm" if type(config).__name__ == "ModelConfig" else "vlm"
         self.extra_body = dict(config.extra_body)
         self.max_parse_retries = config.max_parse_retries
         self.max_tokens = config.max_tokens
@@ -95,7 +133,16 @@ class ChatClient:
             request["max_tokens"] = effective_max_tokens
         if self.extra_body:
             request["extra_body"] = self.extra_body
-        response = self.client.chat.completions.create(**request)
+        try:
+            response = self.client.chat.completions.create(**request)
+        except Exception as exc:
+            raise _friendly_provider_error(
+                exc,
+                model=self.model,
+                base_url=self.base_url,
+                api_key_env=self.api_key_env,
+                role=self.role,
+            ) from exc
         choices = getattr(response, "choices", None) or []
         if not choices:
             raise EmptyResponseError(
@@ -170,4 +217,10 @@ class ChatClient:
         raise AssertionError("unreachable")
 
 
-__all__ = ["ChatClient", "EmptyResponseError", "ResponseParseError", "ResponseTruncatedError"]
+__all__ = [
+    "ChatClient",
+    "EmptyResponseError",
+    "ModelRequestError",
+    "ResponseParseError",
+    "ResponseTruncatedError",
+]

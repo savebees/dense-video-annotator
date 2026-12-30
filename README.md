@@ -94,7 +94,8 @@ Prefer `pip`? `python -m venv .venv && source .venv/bin/activate && pip install 
    ```
 
    Then edit the resulting JSON (or [`configs/videocap.json`](configs/videocap.json)) to point at
-   the models you want.
+   the models you want. Run `uv run videocap doctor --config configs/videocap.json` to check the
+   key env vars, endpoint reachability and model ids before spending tokens.
 2. Export the API key named by `api_key_env`:
 
    ```bash

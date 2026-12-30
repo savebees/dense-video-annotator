@@ -194,7 +194,7 @@ writes that preset as a ready-to-edit config file.
 | `volcengine` | `doubao-seed-2-2-turbo-261215` | same | `ARK_API_KEY` |
 | `gemini` | `gemini-3.8-flash` | same | `GEMINI_API_KEY` |
 | `groq` | `meta-llama/llama-4-scout-17b-16e-instruct` | `llama-3.3-70b-versatile` | `GROQ_API_KEY` |
-| `mistral` | `pixtral-12b-2409` | `mistral-small-latest` | `MISTRAL_API_KEY` |
+| `mistral` | `mistral-small-latest` (Mistral Small 4) | `mistral-small-latest` | `MISTRAL_API_KEY` |
 | `together` | `Qwen/Qwen3-VL-30B-A3B-Instruct` | `meta-llama/Llama-3.3-70B-Instruct-Turbo` | `TOGETHER_API_KEY` |
 | `vllm` (local) | `Qwen/Qwen3-VL-8B-Instruct` | same | `LOCAL_API_KEY` (optional) |
 | `ollama` (local) | `qwen3-vl:8b` | same | `LOCAL_API_KEY` (optional) |
@@ -204,6 +204,20 @@ model or gateway endpoint available to your account. Any OpenAI Chat Completions
 endpoint (including self-hosted gateways) works by writing a normal `vlm`/`llm` block with
 `base_url`, `api_key_env` and `model`; for localhost endpoints set `api_key_env` to
 `LOCAL_API_KEY`, and the adapter sends a placeholder key when the environment variable is unset.
+
+### Checking a configuration (`videocap doctor`)
+
+```bash
+uv run videocap doctor --config configs/videocap.json
+uv run videocap providers --check --config ollama
+```
+
+For each model it prints `OK`/`FAIL`, whether the API key env is set, endpoint reachability
+(`GET {base_url}/models`; no tokens are spent), whether the configured model id is served, and
+for local runtimes a suggested `ollama pull` / `vllm serve` command. Exit code is 1 when a check
+fails. Literal API keys pasted into a config (`api_key_env` or `extra_body`) are rejected by
+`Config.from_dict` with the offending dotted path. `api_key_env=LOCAL_API_KEY` is a placeholder:
+if set on a remote `base_url`, the adapter refuses it instead of sending a dummy key.
 
 ### Local runtimes
 
