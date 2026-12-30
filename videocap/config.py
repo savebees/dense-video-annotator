@@ -33,6 +33,9 @@ class ModelConfig:
     max_retries: int = 2
     max_parse_retries: int = 2
     max_tokens: int | None = None
+    # Minimum spacing between two outgoing requests to this model, in seconds. Useful for
+    # free tiers that rate-limit bursts (e.g. Zhipu GLM-4.6V-Flash returns 429/1305).
+    request_interval_sec: float = 0.0
     extra_body: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -47,6 +50,8 @@ class ModelConfig:
             raise ValueError("max_parse_retries must be non-negative")
         if self.max_tokens is not None and self.max_tokens <= 0:
             raise ValueError("max_tokens must be positive when set")
+        if self.request_interval_sec < 0:
+            raise ValueError("request_interval_sec must be non-negative")
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ModelConfig:
@@ -58,6 +63,7 @@ class ModelConfig:
             max_retries=int(data.get("max_retries", 2)),
             max_parse_retries=int(data.get("max_parse_retries", 2)),
             max_tokens=_optional_int(data.get("max_tokens"), "max_tokens"),
+            request_interval_sec=float(data.get("request_interval_sec", 0.0)),
             extra_body=dict(data.get("extra_body", {})),
         )
 
@@ -81,6 +87,7 @@ class VLMConfig(ModelConfig):
             max_retries=int(data.get("max_retries", 2)),
             max_parse_retries=int(data.get("max_parse_retries", 2)),
             max_tokens=_optional_int(data.get("max_tokens"), "max_tokens"),
+            request_interval_sec=float(data.get("request_interval_sec", 0.0)),
             extra_body=dict(data.get("extra_body", {})),
             frame_height=int(data.get("frame_height", 460)),
         )
@@ -146,6 +153,7 @@ class Config:
                 "max_retries": config.max_retries,
                 "max_parse_retries": config.max_parse_retries,
                 "max_tokens": config.max_tokens,
+                "request_interval_sec": config.request_interval_sec,
                 "extra_body": dict(config.extra_body),
             }
 

@@ -30,8 +30,9 @@ smaller pipeline for speed: 7 s windows, 1 s overlap, 3 evidence frames.
   surprised, then relaxes and raises its arms in a triumphant gesture."
 
 Observation: the free Zhipu tier genuinely rate-limits bursts; with 3 windows the VLM calls are
-bursty. Raising `max_retries` (done in the repo config to 6 for the VLM) helps, but bursts may
-still need a pause between windows or `run --resume`.
+bursty. Raising `max_retries` (done in the repo config to 6 for the VLM) helps. Follow-up:
+`request_interval_sec` (default 1.5 s on the VLM preset) paces consecutive requests to avoid the
+burst in the first place.
 
 ## Step 2 — QA generation + LLM review (`videocap qa --config ... --report ... --review-config ...`)
 

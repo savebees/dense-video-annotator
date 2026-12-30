@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, TypeVar
 
@@ -50,6 +51,8 @@ class ChatClient:
         self.extra_body = dict(config.extra_body)
         self.max_parse_retries = config.max_parse_retries
         self.max_tokens = config.max_tokens
+        self.request_interval_sec = config.request_interval_sec
+        self._last_request_at: float | None = None
         self.last_finish_reason: str | None = None
         self.client = OpenAI(
             api_key=api_key,
@@ -57,6 +60,19 @@ class ChatClient:
             timeout=config.timeout_sec,
             max_retries=config.max_retries,
         )
+
+    def _pace(self) -> None:
+        """Sleep so consecutive requests are at least ``request_interval_sec`` apart."""
+
+        interval = float(getattr(self, "request_interval_sec", 0.0) or 0.0)
+        if interval <= 0:
+            return
+        last = getattr(self, "_last_request_at", None)
+        if last is not None:
+            wait = interval - (time.monotonic() - last)
+            if wait > 0:
+                time.sleep(wait)
+        self._last_request_at = time.monotonic()
 
     def complete(
         self,
@@ -66,6 +82,9 @@ class ChatClient:
     ) -> str:
         """Send a chat completion, using ``max_tokens`` over the configured default."""
 
+        pace = getattr(self, "_pace", None)
+        if callable(pace):
+            pace()
         effective_max_tokens = self.max_tokens if max_tokens is None else max_tokens
         request: dict[str, Any] = {
             "model": self.model,

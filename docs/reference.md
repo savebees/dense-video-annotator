@@ -115,9 +115,10 @@ environment variable that holds its key.
 | --- | --- | --- |
 | `base_url`, `api_key_env`, `model` | required | OpenAI-compatible endpoint, env var name for its key, model id. |
 | `timeout_sec` | `120` | Per-request timeout. |
-| `max_retries` | `2` | Transport-level retries in the OpenAI client. |
+| `max_retries` | `2` | Transport-level retries in the OpenAI client (on 408/409/429/5xx). |
 | `max_parse_retries` | `2` | Format-error retries with the validation error fed back to the model. |
 | `max_tokens` | unset | Output cap for requests of this model; omit for the provider default. |
+| `request_interval_sec` | `0.0` | Minimum spacing in seconds between consecutive requests to this model. Set it for free tiers that rate-limit bursts (the default VLM preset uses `1.5`). |
 | `extra_body` | `{}` | Extra JSON fields merged into each request. |
 | `vlm.frame_height` | `460` | Height frames are scaled to before JPEG encoding. |
 

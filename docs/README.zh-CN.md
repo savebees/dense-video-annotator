@@ -212,6 +212,7 @@ uv run videocap qa annotations.jsonl --output qa.jsonl \
 - [x] Grounded QA：模板题、选择题、LLM 生成、单题过滤与断点续跑。
 - [x] QA 报告中的可选 LLM 答案复核。
 - [x] 已记录一次真实 VLM/LLM 端到端 smoke test，见 [smoke-test-2026-12-30.md](smoke-test-2026-12-30.md)。
+- [x] 模型级 `request_interval_sec` 请求间隔，避免免费额度限流（默认 VLM 为 1.5 秒）。
 
 ## 🩷 致谢
 

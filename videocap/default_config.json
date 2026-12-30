@@ -18,7 +18,8 @@
       "thinking": {
         "type": "disabled"
       }
-    }
+    },
+    "request_interval_sec": 1.5
   },
   "llm": {
     "base_url": "https://api.deepseek.com",
