@@ -339,6 +339,21 @@ def _make_wsgi(state: AppState) -> Callable[..., Any]:
             if method == "GET" and path == "/api/runs":
                 return respond(200, _runs_snapshot(state))
 
+            if method == "GET" and path == "/api/qa-summary":
+                from videocap.aggregate import aggregate_qa_reports
+
+                runs = [state.browser._dir(unquote(run_id)) for run_id in (query.get("run") or [])]
+                if not runs:
+                    runs = [
+                        state.browser._dir(item["run_id"]) for item in _runs_snapshot(state)["runs"]
+                    ]
+                try:
+                    return respond(200, aggregate_qa_reports(runs))
+                except (FileNotFoundError, ValueError) as exc:
+                    return respond(
+                        404 if isinstance(exc, FileNotFoundError) else 400, _error(str(exc))
+                    )
+
             match = re.fullmatch(r"/api/runs/([^/]+)", path)
             if match and method == "GET":
                 run_id = match.group(1)
@@ -368,7 +383,8 @@ def _make_wsgi(state: AppState) -> Callable[..., Any]:
                 run_id = match.group(1)
                 state.browser.run_detail(run_id)
                 fmt = (query.get("format") or ["json"])[0]
-                _primary, annotations, failures = state.browser.export(run_id)
+                primary, annotations, failures = state.browser.export(run_id)
+                _effective, revisions = state.browser.effective_annotations(run_id)
                 if fmt == "csv":
                     fields = [
                         "video_id",
@@ -377,6 +393,7 @@ def _make_wsgi(state: AppState) -> Callable[..., Any]:
                         "split",
                         "captions",
                         "events",
+                        "revision",
                     ]
                     buffer = io.StringIO()
                     writer = csv.DictWriter(buffer, fieldnames=fields, lineterminator="\n")
@@ -392,6 +409,9 @@ def _make_wsgi(state: AppState) -> Callable[..., Any]:
                                     record.get("captions", {}), ensure_ascii=False
                                 ),
                                 "events": json.dumps(record.get("events", []), ensure_ascii=False),
+                                "revision": revisions.get(record["video_id"], {}).get(
+                                    "revision", 0
+                                ),
                             }
                         )
                     body = buffer.getvalue().encode("utf-8")
@@ -408,12 +428,61 @@ def _make_wsgi(state: AppState) -> Callable[..., Any]:
                     return respond(
                         400, _error(f"unsupported export format: {fmt!r} (use json or csv)")
                     )
-                return respond(200, {"annotations": annotations, "failures": failures})
+                return respond(
+                    200,
+                    {
+                        "annotations": annotations,
+                        "failures": failures,
+                        "primary_output": primary,
+                        "revisions": {
+                            key: {
+                                "revision": value["revision"],
+                                "created_at": value.get("created_at"),
+                                "source_sha256": value.get("source_sha256"),
+                            }
+                            for key, value in revisions.items()
+                        },
+                    },
+                )
 
             match = re.fullmatch(r"/api/runs/([^/]+)/revisions", path)
             if match and method == "GET":
-                _effective, revisions = state.browser.effective_annotations(match.group(1))
-                return respond(200, {"revisions": revisions})
+                run_id = match.group(1)
+                state.browser._dir(run_id)
+                _effective, revisions = state.browser.effective_annotations(run_id)
+                from videocap.revisions import run_history
+
+                history = run_history(state.browser._dir(run_id))
+                for video in history["videos"]:
+                    for entry in video["history"]:
+                        entry.pop("diff", None)
+                return respond(200, {"revisions": revisions, "history": history})
+
+            match = re.fullmatch(r"/api/runs/([^/]+)/videos/([^/]+)/revisions/([0-9]+)/diff", path)
+            if match and method == "GET":
+                from videocap.revisions import video_diff
+
+                run_dir = state.browser._dir(match.group(1))
+                video_id = unquote(match.group(2))
+                revision = int(match.group(3))
+                source = (query.get("from") or ["previous"])[0]
+                try:
+                    if source == "previous":
+                        start = None
+                    elif source == "original":
+                        start = 0
+                    else:
+                        start = int(source)
+                except ValueError:
+                    return respond(
+                        400, _error("from must be previous, original or a revision number")
+                    )
+                try:
+                    return respond(
+                        200, video_diff(run_dir, video_id, revision, from_revision=start)
+                    )
+                except KeyError:
+                    return respond(404, _error("unknown revision or video", 404))
 
             match = re.fullmatch(r"/api/runs/([^/]+)/videos/([^/]+)/revisions", path)
             if match and method == "PUT":

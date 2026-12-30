@@ -131,3 +131,11 @@ cited events. Verdicts never change or remove QA records; they live in the repor
 Verdicts are checkpointed per `qa_id` in `review/<video_id>.json`; after a failure or interruption
 `--resume` sends only the answers that still lack a verdict, and a run resumed with a different
 reviewer model is rejected.
+
+### Dataset QA report across runs
+
+```bash
+uv run videocap qa-report runs/nightly runs/morning --output qa-summary.json
+```
+
+Each run directory uses its latest `qa-report.json` (or the report selected by `qa_reports/latest*.json` pointers); explicit report JSON files are also accepted. The summary includes run/video/example counts, rejected totals and reasons, grounding F1 mean/min, LLM review verdicts overall and per model, and per-run records. Duplicate QA examples are rejected rather than silently double-counted. Use `--format markdown` or `csv` for a quick table; the web UI button **Dataset QA report** exposes the same aggregate over runs.

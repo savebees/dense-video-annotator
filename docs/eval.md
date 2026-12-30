@@ -76,3 +76,12 @@ the best reference per dimension). Use JSON when you need the lossless report.
 
 If neither the CLI `--split` nor the records carry a split, the report says `unspecified`. A single
 unique split present on all records is used automatically; explicit `--split` always wins.
+
+## Dataset evaluation summary
+
+```bash
+uv run videocap eval-report report-nightly.json report-morning.json --output eval-summary.json
+uv run videocap eval-report reports/ --output eval-summary.md --format markdown
+```
+
+Aggregates one or more `videocap-eval/v0.1`/`v0.2` JSON reports: totals for runs/videos/accepted and per-metric dataset mean/min/max, with every run's aggregates and source path preserved in `records`.

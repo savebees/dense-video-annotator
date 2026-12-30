@@ -78,6 +78,8 @@ videocap eval CANDIDATES REFERENCE [REFERENCE ...] --output REPORT
 
 ### `videocap qa`
 
+#### QA generation
+
 ```text
 videocap qa ANNOTATIONS --output QA_JSONL [--split NAME] [--no-choices]
               [--config CONFIG] [--generated-questions N]
@@ -97,6 +99,39 @@ videocap qa ANNOTATIONS --output QA_JSONL [--split NAME] [--no-choices]
 | `--max-batch-failures` | Stop after this many consecutive failed videos. |
 
 See [qa.md](qa.md) for filtering, review verdicts and report fields.
+
+### Dataset summaries: `videocap qa-report` and `videocap eval-report`
+
+```text
+videocap qa-report RUN_OR_REPORT [...] --output PATH [--format json|markdown|csv]
+videocap eval-report REPORT_OR_DIR [...] --output PATH [--format json|markdown|csv]
+```
+
+`qa-report` aggregates QA quality and LLM review verdicts across run directories (each run
+contributes its latest selected `qa-report.json`) or explicit QA report JSON files. It reports
+run/video/example totals, rejected counts by reason, answer-grounding F1 mean/min, verdicts
+overall and by model, and per-run/per-video records. Duplicate QA examples are refused rather than
+double-counted. `eval-report` combines evaluation JSON reports across runs (both `v0.1` single and
+`v0.2` multi-reference reports; per-run aggregates are preserved). JSON is lossless; Markdown and
+CSV are convenience views. The web UI also exposes the same aggregate for all runs via the
+"Dataset QA report" button and `GET /api/qa-summary`.
+
+### Revision history: `videocap revisions`
+
+```text
+videocap revisions --run RUN_DIR_OR_ID [--runs-root runs] [--video VIDEO_ID]
+                    [--revision N] [--against previous|original|N] [--format text|json|markdown]
+                    [--output PATH]
+```
+
+Prints every saved human revision with its timestamp and change summary. Diffs align captions by
+field name and events by `event_id` (not list position); an event addition, removal, boundary,
+evidence-frame list or caption change is reported separately. `--revision N` compares the saved
+revision with its predecessor by default; `--against original` (or `0`) compares with the original
+`annotations.jsonl`, which is never modified. The JSON output is suitable for scripts. The same
+history is available at `GET /api/runs/{run_id}/revisions` (`history` plus the legacy `revisions`
+last-revision map) and `GET /api/runs/{run_id}/videos/{video_id}/revisions/{n}/diff` in the web UI,
+which shows a revision timeline and original/current switching for each annotated video.
 
 ## Configuration keys
 

@@ -211,12 +211,19 @@ def test_qa_report_pointer_ignores_stale_review_after_unreviewed_job(tmp_path):
     rfile.write_text(json.dumps(reviewed))
     (reports / "latest.json").write_text(json.dumps({"report": str(rfile)}))
     app = _make_wsgi(state)
-    status = json.loads(_wsgi_call(app, "GET", "/api/runs/r1/qa-status")[2])
-    assert status["report_kind"] == "reviewed" and status["rejected_total"] == 3
-    assert _wsgi_call(app, "GET", "/api/runs/r1/qa-report")[0] == 200
-    # A newer unreviewed run must hide the older review report.
+    # The reviewed report pointer is usable by the aggregate even before a newer
+    # unreviewed job exists; test the newer-report behavior first.
     (reports / "latest.none.json").write_text(
         json.dumps({"review_requested": False, "created_at": "2026-12-29T02:00:00+00:00"})
+    )
+    (reports / "latest.json").write_text(
+        json.dumps(
+            {
+                "report": str(rfile),
+                "created_at": "2026-12-29T01:00:00+00:00",
+                "review_requested": True,
+            }
+        )
     )
     status = json.loads(_wsgi_call(app, "GET", "/api/runs/r1/qa-status")[2])
     assert (
@@ -225,6 +232,19 @@ def test_qa_report_pointer_ignores_stale_review_after_unreviewed_job(tmp_path):
         and status["rejected_total"] == 0
     )
     assert _wsgi_call(app, "GET", "/api/runs/r1/qa-report")[0] == 404
+    # A newer reviewed report restores the reviewed view.
+    (reports / "latest.json").write_text(
+        json.dumps(
+            {
+                "report": str(rfile),
+                "created_at": "2026-12-29T03:00:00+00:00",
+                "review_requested": True,
+            }
+        )
+    )
+    status = json.loads(_wsgi_call(app, "GET", "/api/runs/r1/qa-status")[2])
+    assert status["report_kind"] == "reviewed" and status["rejected_total"] == 3
+    assert _wsgi_call(app, "GET", "/api/runs/r1/qa-report")[0] == 200
 
 
 def test_revision_endpoint_saves_lineage_and_effective_export(tmp_path):

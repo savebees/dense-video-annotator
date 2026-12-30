@@ -239,3 +239,9 @@ Paste into Claude Code, Codex or another agent:
 ## License
 
 Released under the [MIT License](LICENSE).
+
+## 📈 Dataset summaries and revision history
+
+- `videocap qa-report RUN_OR_REPORT ... --output summary.json` aggregates QA quality and LLM review verdicts across runs.
+- `videocap eval-report REPORT_OR_DIR ... --output summary.json` aggregates evaluation reports across runs.
+- `videocap revisions --run RUN --video VIDEO` shows saved human revision history and structured field/event diffs; the web UI adds a revision timeline and original/current view.

@@ -232,6 +232,34 @@ def _parser() -> argparse.ArgumentParser:
         help="Check configured VLM/LLM endpoints and key env variables without token spend",
     )
     doctor.add_argument("--config", required=True, help="Config JSON to check")
+    qa_summary = subcommands.add_parser(
+        "qa-report", help="Aggregate QA quality/LLM review reports from several runs"
+    )
+    qa_summary.add_argument("inputs", nargs="+", metavar="RUN_OR_REPORT")
+    qa_summary.add_argument("--output", required=True)
+    qa_summary.add_argument("--format", choices=("json", "markdown", "csv"), default="json")
+    eval_summary = subcommands.add_parser(
+        "eval-report", help="Aggregate evaluation JSON reports across runs"
+    )
+    eval_summary.add_argument("inputs", nargs="+", metavar="REPORT_OR_DIR")
+    eval_summary.add_argument("--output", required=True)
+    eval_summary.add_argument("--format", choices=("json", "markdown", "csv"), default="json")
+    revisions = subcommands.add_parser(
+        "revisions", help="Show human revision history and field/event diffs for a run"
+    )
+    revisions.add_argument(
+        "--run", required=True, help="Run directory (or run id under --runs-root)"
+    )
+    revisions.add_argument("--runs-root", default="runs")
+    revisions.add_argument("--video", help="One video id; default all annotated videos")
+    revisions.add_argument("--revision", type=int, help="Show the diff introduced by this revision")
+    revisions.add_argument(
+        "--against",
+        default="previous",
+        help="Commit-style comparison base: previous, original or 0..N",
+    )
+    revisions.add_argument("--format", choices=("text", "json", "markdown"), default="text")
+    revisions.add_argument("--output", help="Optional output path; default prints to stdout")
     return parser
 
 
@@ -341,6 +369,89 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if args.command == "doctor":
         _run_doctor(Config.load(args.config))
+        return 0
+    if args.command in {"qa-report", "eval-report"}:
+        from videocap.aggregate import (
+            aggregate_eval_reports,
+            aggregate_qa_reports,
+            render_summary,
+        )
+
+        report = (
+            aggregate_qa_reports(args.inputs)
+            if args.command == "qa-report"
+            else aggregate_eval_reports(args.inputs)
+        )
+        if args.format == "json":
+            atomic_write_json(Path(args.output).expanduser(), report)
+        else:
+            atomic_write_text(Path(args.output).expanduser(), render_summary(report, args.format))
+        print(args.output)
+        return 0
+    if args.command == "revisions":
+        from videocap.revisions import (
+            render_diff_text,
+            render_history_markdown,
+            revision_history,
+            run_history,
+            video_diff,
+        )
+
+        root = Path(args.run).expanduser()
+        if not root.is_dir():
+            root = Path(args.runs_root).expanduser() / args.run
+        if not root.is_dir():
+            raise FileNotFoundError(f"run directory not found: {args.run}")
+        if args.revision is not None:
+            if not args.video:
+                raise ValueError("--revision requires --video")
+            if args.format == "markdown":
+                raise ValueError("a revision diff supports text or json, not markdown")
+            try:
+                against = (
+                    None
+                    if args.against == "previous"
+                    else (0 if args.against == "original" else int(args.against))
+                )
+            except ValueError as exc:
+                raise ValueError("--against must be previous, original or 0..N") from exc
+            try:
+                delta = video_diff(root, args.video, args.revision, from_revision=against)
+            except KeyError as exc:
+                raise ValueError(f"unknown video or revision: {exc}") from exc
+            rendered = (
+                json.dumps(delta, ensure_ascii=False, indent=2) + "\n"
+                if args.format == "json"
+                else render_diff_text(delta)
+            )
+        elif args.video:
+            try:
+                detail = revision_history(root, args.video)
+            except KeyError as exc:
+                raise ValueError(f"video has no annotation: {args.video}") from exc
+            if args.format == "json":
+                rendered = json.dumps(detail, ensure_ascii=False, indent=2) + "\n"
+            else:
+                rendered = render_history_markdown({"run_id": root.name, "videos": [detail]})
+        else:
+            document = run_history(root)
+            rendered = (
+                json.dumps(document, ensure_ascii=False, indent=2) + "\n"
+                if args.format == "json"
+                else render_history_markdown(document)
+            )
+        if args.output:
+            output = Path(args.output).expanduser()
+            if args.format == "json":
+                payload = (
+                    delta if args.revision is not None else (detail if args.video else document)
+                )
+                atomic_write_json(output, payload)
+            else:
+                atomic_write_text(output, rendered)
+            print(output)
+        else:
+            print(rendered, end="")
         return 0
     if args.command == "ui":
         from videocap.ui import serve

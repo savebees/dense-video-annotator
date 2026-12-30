@@ -78,3 +78,17 @@ details.builder textarea { width:100%; margin:4px 0; }
 .rev-tag { font-size:11px; background:#e0f5e9; color:var(--ok); border-radius:999px; padding:1px 8px; margin-left:6px; }
 .qa-empty { color:var(--muted); padding:6px 0; }
 select { font:13px -apple-system,'Segoe UI',sans-serif; border:1px solid var(--line); border-radius:6px; padding:5px 8px; background:#fff; color:var(--ink); width:100%; }
+
+.revision-history { border:1px solid var(--line); border-radius:7px; padding:8px 10px; background:#f8faff; }
+.revision-history summary { color:var(--ink); font-weight:600; }
+.revision-list { display:flex; flex-direction:column; gap:5px; align-items:flex-start; margin:8px 0; }
+.revision-item { text-align:left; width:100%; display:flex; gap:8px; flex-wrap:wrap; }
+.revision-item.selected { border-color:var(--accent); background:#eaf1ff; }
+.revision-item span { color:var(--muted); font-size:11px; }
+.revision-switcher { display:flex; flex-direction:column; gap:5px; border-top:1px solid var(--line); padding-top:8px; }
+.revision-change { border:1px solid var(--line); background:#fff; border-radius:6px; padding:6px 9px; margin:6px 0; overflow-wrap:anywhere; }
+.revision-change b { font-size:12px; } .revision-change p { margin:4px 0; }
+.diff-before { background:#fff1ef; color:#912018; white-space:pre-wrap; padding:4px 6px; margin-top:3px; }
+.diff-after { background:#edf8ef; color:#116237; white-space:pre-wrap; padding:4px 6px; margin-top:3px; }
+.qa-verdict { margin-top:6px; padding:5px 8px; border-radius:5px; background:#fff3d6; color:var(--warn); font-size:12px; }
+.qa-verdict.supported { background:#e0f5e9; color:var(--ok); } .qa-verdict.unsupported { background:#fde8e6; color:var(--bad); }

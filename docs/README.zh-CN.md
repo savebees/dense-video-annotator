@@ -223,3 +223,9 @@ uv run videocap qa annotations.jsonl --output qa.jsonl \
 ## License
 
 基于 [MIT License](../LICENSE) 发布。
+
+## 📈 数据集汇总与修订历史
+
+- `videocap qa-report RUN_OR_REPORT ... --output summary.json` 汇总多次运行的 QA 质量与 LLM 复核 verdict。
+- `videocap eval-report REPORT_OR_DIR ... --output summary.json` 汇总多次运行的评估报告。
+- `videocap revisions --run RUN --video VIDEO` 查看人工修订历史及按字段/事件对齐的差异；Web UI 提供修订时间线和原始/当前标注切换。

@@ -1,8 +1,8 @@
 (() => {
   "use strict";
-  const state = { runs: [], selectedRun: null, detail: null, selectedVideo: null, activeTab: "events", qa: null, filter: "", qaStatus: null, qaReport: null, qaJobPolling: false };
+  const state = { runs: [], selectedRun: null, detail: null, selectedVideo: null, activeTab: "events", qa: null, filter: "", qaStatus: null, qaReport: null, qaJobPolling: false, revisionNumber: null, revisionBase: "previous", hideOriginal: false, history: {} };
   const STATUS_LABELS = { queued: "queued", running: "running", completed: "completed", done_with_failures: "partly failed", failed: "failed", interrupted: "interrupted", partial: "partial", cancelled: "cancelled" };
-  const liveRefresh = { timer: null };
+  const liveRefresh = { timer: null, lastRefresh: 0 };
 
   const $ = (id) => document.getElementById(id);
   const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -46,6 +46,8 @@
     const hasActive = state.runs.some((run) => run.job && ["queued", "running"].includes(run.job.status)) || state.runs.some((run) => ["queued", "running"].includes(run.status));
     if (hasActive && !liveRefresh.timer) {
       liveRefresh.timer = setInterval(async () => {
+        if (Date.now() - liveRefresh.lastRefresh < 10000) return;
+        liveRefresh.lastRefresh = Date.now();
         try { await loadRuns(true); } catch { /* transient */ }
         if (!state.runs.some((run) => ["queued", "running"].includes(run.status) || (run.job && ["queued", "running"].includes(run.job.status)))) {
           clearInterval(liveRefresh.timer); liveRefresh.timer = null;
@@ -57,14 +59,21 @@
   async function loadRuns(keepSelection, opts = {}) {
     const data = await api("/api/runs");
     state.runs = data.runs || [];
+    const summaryButton = $("qa-summary-run");
+    if (summaryButton) summaryButton.hidden = state.runs.length === 0;
     renderRuns();
     scheduleIfLive();
     if (keepSelection && state.selectedRun) {
       // Refresh the open run without resetting the selected video or active tab.
       try {
+        const changed = state.runs.find((run) => run.run_id === state.selectedRun);
+        const signature = JSON.stringify(changed ? { status: changed.status, job: changed.job && changed.job.status, progress: changed.progress } : null);
+        if (opts.forceDetail !== true && Date.now() - liveRefresh.lastRefresh < 400 && signature === liveRefresh.signature) return;
+        liveRefresh.lastRefresh = Date.now();
+        liveRefresh.signature = signature;
         state.detail = await api(`/api/runs/${encodeURIComponent(state.selectedRun)}`);
         renderRunDetail();
-        if (!opts.skipVideo) renderVideo();
+        if (!opts.skipVideo) await renderVideo();
       } catch { /* keep previous detail */ }
     }
   }
@@ -136,7 +145,7 @@
       if (!opts.silent) {
         const first = detail.annotations[0] || null;
         state.selectedVideo = first ? first.video_id : (detail.failures[0] ? detail.failures[0].video_id : null);
-        state.qa = null;
+        state.qa = null; state.revisionNumber = null; state.hideOriginal = false;
         renderVideo();
       }
     } catch (error) { toast(`Cannot open run: ${error.message}`); }
@@ -178,7 +187,7 @@
         <span>${esc(r.id)}</span>${r.ok ? "<small>done</small>" : '<small class="fail">failed</small>'}
       </div>`).join("") || '<div class="muted" style="padding:8px">No matching videos</div>';
     for (const row of $("video-list").querySelectorAll(".vrow")) {
-      row.onclick = () => { state.selectedVideo = row.dataset.id; state.qa = null; state.activeTab = "events"; renderVideoList(); renderVideo(); };
+      row.onclick = () => { state.selectedVideo = row.dataset.id; state.qa = null; state.activeTab = "events"; state.revisionNumber = null; state.hideOriginal = false; renderVideoList(); renderVideo(); };
     }
   }
 
@@ -186,8 +195,12 @@
     const host = $("video-detail");
     if (!state.selectedVideo) { host.innerHTML = '<div class="empty">Select a video</div>'; return; }
     const d = state.detail, videoId = state.selectedVideo;
-    const record = d.annotations.find((a) => a.video_id === videoId);
+    const latest = d.annotations.find((a) => a.video_id === videoId);
+    const original = d.annotations_original && d.annotations_original.find((a) => a.video_id === videoId);
+    const revMeta = state.revisionNumber != null ? state.history[`${state.selectedRun}:${videoId}:${state.revisionNumber}:${state.revisionBase}`] : null;
+    const record = revMeta ? ((revMeta.to_revision === 0 || state.hideOriginal) ? original : latest) : (state.hideOriginal ? original : latest);
     const failure = d.failures.find((f) => f.video_id === videoId);
+    if (!record && latest) { host.innerHTML = '<div class="empty">Loading revision…</div>'; return; }
     if (!record) {
       host.innerHTML = `<div class="empty"><h3>${esc(videoId)} failed</h3><p>${esc(failure?.message || "Not annotated yet")}</p></div>`;
       return;
@@ -210,6 +223,7 @@
         <button id="edit-record" class="ghost small">Edit captions / events</button>
         <span class="muted" id="edit-hint">Original annotations.jsonl is never overwritten.</span>
       </div>
+      <div id="revision-panel"></div>
       <div class="tabs">
         <div class="tab ${state.activeTab === "events" ? "active" : ""}" data-tab="events">Events (${events.length})</div>
         <div class="tab ${state.activeTab === "captions" ? "active" : ""}" data-tab="captions">Captions (5)</div>
@@ -235,8 +249,12 @@
     host.querySelectorAll(".tab").forEach((tab) => {
       tab.onclick = () => { state.activeTab = tab.dataset.tab; renderVideo(); };
     });
+    await renderRevisionPanel(videoId, record, latest);
     const editBtn = $("edit-record");
-    if (editBtn) editBtn.onclick = () => openEditor(record, videoId);
+    if (editBtn) {
+      editBtn.onclick = () => openEditor(latest, videoId);
+      editBtn.hidden = Boolean(state.revisionNumber != null || state.hideOriginal);
+    }
     const body = $("tab-body");
     if (state.activeTab === "events") body.innerHTML = eventList || '<div class="empty">No events</div>';
     else if (state.activeTab === "captions") body.innerHTML = captions;
@@ -247,6 +265,89 @@
       if (gen) gen.onclick = () => startQaJob(false);
       if (rev) rev.onclick = () => startQaJob(true);
     }
+  }
+
+  function diffHtml(delta) {
+    let html = "";
+    for (const [key, pair] of Object.entries(delta.captions || {})) {
+      html += `<div class="revision-change"><b>caption.${esc(key)}</b><div class="diff-before">− ${esc(pair.before)}</div><div class="diff-after">+ ${esc(pair.after)}</div></div>`;
+    }
+    for (const event of delta.events.added) html += `<div class="revision-change"><b>+ ${esc(event.event_id)}</b><p>${esc(event.caption)}</p></div>`;
+    for (const event of delta.events.removed) html += `<div class="revision-change"><b>− ${esc(event.event_id)}</b><p>${esc(event.caption)}</p></div>`;
+    for (const event of delta.events.changed) {
+      for (const [key, pair] of Object.entries(event.fields)) {
+        const show = (value) => typeof value === "string" ? esc(value) : esc(JSON.stringify(value, null, 2));
+        html += `<div class="revision-change"><b>${esc(event.event_id)}.${esc(key)}</b><div class="diff-before">− ${show(pair.before)}</div><div class="diff-after">+ ${show(pair.after)}</div></div>`;
+      }
+    }
+    return html || '<div class="muted">No content changes in this revision.</div>';
+  }
+
+  async function showRevision(videoId, number, base) {
+    state.revisionNumber = number;
+    state.revisionBase = base;
+    const from = base === "previous" ? null : base === "original" ? 0 : base;
+    const qs = from == null ? "" : `?from=${encodeURIComponent(from)}`;
+    try {
+      const delta = await api(`/api/runs/${encodeURIComponent(state.selectedRun)}/videos/${encodeURIComponent(videoId)}/revisions/${number}/diff${qs}`);
+      state.history[`${state.selectedRun}:${videoId}:${number}:${base}`] = delta;
+      state.hideOriginal = base === "original";
+      await renderVideo();
+    } catch (error) { toast(error.message); }
+  }
+
+  async function renderRevisionPanel(videoId, shown, latest) {
+    const host = $("revision-panel"); host.innerHTML = "";
+    const meta = state.detail.revisions && state.detail.revisions[videoId];
+    if (!meta) return;
+    const pinsSelected = state.revisionNumber != null;
+    let data;
+    try { data = await api(`/api/runs/${encodeURIComponent(state.selectedRun)}/revisions`); }
+    catch (error) { host.innerHTML = `<div class="muted">Revision history unavailable: ${esc(error.message)}</div>`; return; }
+    if (host !== $("revision-panel") || state.selectedVideo !== videoId || state.revisionNumber !== (pinsSelected ? state.revisionNumber : null)) return;
+    const video = (data.history && data.history.videos || []).find((item) => item.video_id === videoId);
+    const entries = video ? video.history : [];
+    host.innerHTML = `<details class="revision-history" open><summary>Revision history (${entries.length}) · ${pinsSelected ? "pinned" : "latest"} r${pinsSelected ? esc(state.revisionNumber) : esc(meta.revision)}</summary>
+      <div class="revision-list">${entries.slice().reverse().map((entry) => `
+        <button type="button" class="revision-item small ${state.revisionNumber === entry.revision ? "selected" : ""}" data-rev="${entry.revision}">r${entry.revision} · ${esc(entry.created_at)} <span>${esc(entry.changes.join(", ") || "no changes")}</span></button>`).join("")}
+        ${pinsSelected ? `<button type="button" class="ghost small" id="show-latest">View latest r${esc(meta.revision)}</button>` : ""}
+        ${pinsSelected || state.hideOriginal ? '<button type="button" class="ghost small" id="show-original">View original annotation</button>' : ''}
+      </div>
+      ${shown ? `<div class="revision-switcher">${meta.revision > 0 ? '<label class="hint">Compare base <select id="revision-base">' + entries.slice().reverse().map((entry) => `<option value="${entry.revision}">r${entry.revision}</option>`).join("") + '<option value="original">original annotation (r0)</option></select></label>' : ""}
+        ${state.hideOriginal ? '<span class="rev-tag">viewing original r0</span>' : ""}${pinsSelected ? `<span class="rev-tag">pinned r${esc(state.revisionNumber)}</span>` : ""}</div>` : ""}
+    </details>`;
+    host.querySelectorAll(".revision-item").forEach((button) => {
+      button.onclick = () => showRevision(videoId, Number(button.dataset.rev), Number(button.dataset.rev) === meta.revision ? state.revisionBase : "previous");
+    });
+    const baseForShown = state.revisionBase === "previous" ? (Number(meta.revision) > 1 ? Number(meta.revision) - 1 : "original") : state.revisionBase;
+    const selectedNumber = pinsSelected ? Number(state.revisionNumber) : Number(meta.revision);
+    const cacheKey = `${state.selectedRun}:${videoId}:${selectedNumber}:${baseForShown}`;
+    const delta = state.history[cacheKey];
+    if (delta) {
+      const hostDiff = document.createElement("div");
+      hostDiff.innerHTML = diffHtml(delta);
+      host.appendChild(hostDiff);
+    } else if (meta.revision > 0) {
+      const qs = state.revisionBase === "previous" ? "" : `?from=${encodeURIComponent(state.revisionBase === "original" ? 0 : state.revisionBase)}`;
+      const selectedForFetch = selectedNumber;
+      api(`/api/runs/${encodeURIComponent(state.selectedRun)}/videos/${encodeURIComponent(videoId)}/revisions/${selectedForFetch}/diff${qs}`).then((value) => {
+        state.history[cacheKey] = value;
+        const stillShown = (pinsSelected ? state.revisionNumber : null) === (pinsSelected ? selectedForFetch : null);
+        if (state.selectedRun && state.selectedVideo === videoId && $("revision-panel") && stillShown) renderRevisionPanel(videoId, shown, latest);
+      }).catch(() => {});
+    }
+    const base = $("revision-base");
+    if (base) {
+      base.value = state.revisionBase;
+      base.onchange = () => {
+        const option = base.value;
+        showRevision(videoId, pinsSelected ? Number(state.revisionNumber) : Number(meta.revision), option === "original" ? "original" : Number(option));
+      };
+    }
+    const originalButton = $("show-original");
+    if (originalButton) originalButton.onclick = () => { state.hideOriginal = true; state.revisionNumber = null; renderVideo(); };
+    const latestButton = $("show-latest");
+    if (latestButton) latestButton.onclick = () => { state.hideOriginal = false; state.revisionNumber = null; state.revisionBase = "previous"; renderVideo(); };
   }
 
   async function qaHtml() {
@@ -295,6 +396,7 @@
         <p class="a">${esc(qa.answer)}</p>
         ${qa.choices ? `<ol class="choices">${qa.choices.map((c) => `<li>${esc(c)}</li>`).join("")}</ol>` : ""}
         <div class="prov">events: ${esc((qa.provenance.event_ids || []).join(", "))} · frames: ${esc((qa.provenance.evidence_frames_ms || []).join(", ") || "—")}</div>
+        ${(() => { const r = state.qaReport && state.qaReport.videos && state.qaReport.videos.find((v) => v.video_id === state.selectedVideo); const verdict = r && r.reviews && r.reviews[qa.qa_id]; return verdict ? `<div class="qa-verdict ${esc(verdict.verdict)}">${esc(verdict.verdict)} · ${esc(verdict.reason)}</div>` : ""; })()}
       </div>`).join("");
     return toolbar + state.qa;
   }
@@ -448,6 +550,12 @@
     $("store-path").textContent = location.origin;
     $("toggle-new").onclick = () => $("new-run").classList.toggle("hidden");
     $("refresh-runs").onclick = () => loadRuns(true);
+    $("qa-summary-run").onclick = async () => {
+      try {
+        const summary = await api("/api/qa-summary");
+        toast(`Dataset: ${summary.runs} runs, ${summary.videos} videos, ${summary.examples} QA examples, ${summary.rejected_total} rejected, ${summary.reviewed_videos} reviewed`, true);
+      } catch (error) { toast(error.message); }
+    };
     $("start-run").onclick = startRun;
     $("check-config").onclick = checkConfig;
     $("build-manifest").onclick = buildManifest;
