@@ -35,7 +35,7 @@ TOKENIZER_MODES = ("cjk_char", "cjk_bigram")
 DEFAULT_TOKENIZER = "cjk_char"
 _TOKENIZER_MODES = TOKENIZER_MODES
 _TIE_TOLERANCE = 1e-9
-_LOWER_IS_BETTER = frozenset({"temporal_coverage_delta", "hallucination"})
+_LOWER_IS_BETTER = frozenset({"temporal_coverage_delta", "hallucination", "contradiction_rate"})
 
 
 def _validate_tokenizer(tokenizer: str) -> str:
@@ -143,8 +143,17 @@ def evaluate_record(
     *,
     thresholds: Mapping[str, float] = DEFAULT_THRESHOLDS,
     tokenizer: str = DEFAULT_TOKENIZER,
+    factuality: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Evaluate one annotation against a reference and apply acceptance thresholds."""
+    """Evaluate one annotation against a reference and apply acceptance thresholds.
+
+    ``factuality`` optionally supplies evidence-relative QA verdicts (the ``factuality``
+    map from a QA quality report or ``{"qa_id": {"verdict": ...}}``). Only when it is
+    present are ``factuality_f1`` (supported / all verdicts) and ``contradiction_rate``
+    (contradicted / all verdicts) added to the metric dictionary; callers can enforce
+    them via ``thresholds`` (e.g. ``{"factuality_f1": 0.8, "contradiction_rate": 0.1}``).
+    Without it the legacy metrics and the default acceptance decision are unchanged.
+    """
 
     _validate_tokenizer(tokenizer)
     validate_record(candidate)
@@ -198,11 +207,28 @@ def evaluate_record(
             _tokens(reference_all_text, tokenizer),
         ),
     }
+    if factuality is not None:
+        if not isinstance(factuality, Mapping):
+            raise ValueError("factuality must map qa_id to a verdict object")
+        verdicts = [
+            entry.get("verdict") for entry in factuality.values() if isinstance(entry, Mapping)
+        ]
+        if any(
+            verdict not in {"supported", "contradicted", "unverifiable"} for verdict in verdicts
+        ):
+            raise ValueError("factuality verdict must be supported, contradicted or unverifiable")
+        total = len(verdicts)
+        metrics["factuality_f1"] = (
+            sum(verdict == "supported" for verdict in verdicts) / total if total else 1.0
+        )
+        metrics["contradiction_rate"] = (
+            sum(verdict == "contradicted" for verdict in verdicts) / total if total else 0.0
+        )
     accepted = all(
         metrics[name] <= threshold if name in _LOWER_IS_BETTER else metrics[name] >= threshold
         for name, threshold in thresholds.items()
     )
-    return {
+    result = {
         "video_id": candidate["video_id"],
         "accepted": accepted,
         "caption_f1_by_dimension": caption_scores,
@@ -211,6 +237,17 @@ def evaluate_record(
         "reference_events": len(reference["events"]),
         "metrics": metrics,
     }
+    if factuality is not None:
+        verdicts = [
+            entry.get("verdict") for entry in factuality.values() if isinstance(entry, Mapping)
+        ]
+        result["factuality_summary"] = {
+            "answers": len(verdicts),
+            "supported": sum(verdict == "supported" for verdict in verdicts),
+            "contradicted": sum(verdict == "contradicted" for verdict in verdicts),
+            "unverifiable": sum(verdict == "unverifiable" for verdict in verdicts),
+        }
+    return result
 
 
 def _dataset_split(
@@ -243,8 +280,14 @@ def evaluate_dataset(
     split: str = "unspecified",
     thresholds: Mapping[str, float] = DEFAULT_THRESHOLDS,
     tokenizer: str = DEFAULT_TOKENIZER,
+    factuality: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Evaluate an aligned dataset and return per-video and macro metrics."""
+    """Evaluate an aligned dataset and return per-video and macro metrics.
+
+    ``factuality`` optionally maps ``video_id`` to that video's QA factuality verdicts
+    (as stored in a QA quality report's ``videos[].factuality``). Only supplied videos get
+    factuality metrics; videos without verdicts do not dilute dataset means.
+    """
 
     _validate_tokenizer(tokenizer)
     split = _dataset_split(split, candidates, references)
@@ -260,10 +303,15 @@ def evaluate_dataset(
             reference_by_id[video_id],
             thresholds=thresholds,
             tokenizer=tokenizer,
+            factuality=(factuality or {}).get(video_id),
         )
         for video_id in sorted(candidate_by_id)
     ]
-    metric_names = tuple(records[0]["metrics"])
+    metric_names = tuple(
+        name
+        for name in records[0]["metrics"]
+        if all(name in record["metrics"] for record in records)
+    )
     aggregate = {
         name: sum(record["metrics"][name] for record in records) / len(records)
         for name in metric_names
@@ -277,7 +325,7 @@ def evaluate_dataset(
             for dimension in DIMENSIONS
         }
     )
-    return {
+    report = {
         "schema_version": "videocap-eval/v0.1",
         "split": split,
         "thresholds": dict(thresholds),
@@ -287,6 +335,21 @@ def evaluate_dataset(
         "aggregate": aggregate,
         "records": records,
     }
+    if factuality is not None:
+        supplied = [
+            records[i]["factuality_summary"]
+            for i in range(len(records))
+            if "factuality_summary" in records[i]
+        ]
+        report["factuality_summary"] = {
+            "videos_with_verdicts": len(supplied),
+            "videos_without_verdicts": len(records) - len(supplied),
+            "answers": sum(item["answers"] for item in supplied),
+            "supported": sum(item["supported"] for item in supplied),
+            "contradicted": sum(item["contradicted"] for item in supplied),
+            "unverifiable": sum(item["unverifiable"] for item in supplied),
+        }
+    return report
 
 
 @dataclass(frozen=True)
@@ -316,6 +379,7 @@ def evaluate_references(
     split: str = "unspecified",
     thresholds: Mapping[str, float] = DEFAULT_THRESHOLDS,
     tokenizer: str = DEFAULT_TOKENIZER,
+    factuality: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Evaluate one candidate set against several named references and compare them.
 
@@ -348,6 +412,7 @@ def evaluate_references(
             split=split,
             thresholds=thresholds,
             tokenizer=tokenizer,
+            factuality=factuality,
         )
         report_ids = tuple(row["video_id"] for row in report["records"])
         if report_ids != tuple(expected_ids):

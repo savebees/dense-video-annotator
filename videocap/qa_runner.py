@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from videocap.adapters.llm import LLM
+from videocap.factuality import review_factuality, summarize_claims
 from videocap.io import atomic_write_json, atomic_write_jsonl
 from videocap.qa import build_qa_record, generate_qa, qa_quality_report, validate_qa_provenance
 from videocap.qa_review import review_missing_examples, summarize_reviews
@@ -95,6 +96,7 @@ def run_qa(
     resume: bool = False,
     max_batch_failures: int | None = None,
     review_llm: LLM | None = None,
+    factuality_llm: LLM | None = None,
     should_stop: Callable[[], bool] | None = None,
 ) -> QARunResult:
     """Build QA for every annotation, saving progress after each video.
@@ -113,6 +115,11 @@ def run_qa(
     interrupted review can be resumed for just the missing items. Review verdicts
     appear under ``reviews`` in the quality report (with a top-level
     ``review_summary``) only; they never change or remove generated examples.
+
+    When ``factuality_llm`` is given, every example also gets sentence-claim verdicts
+    (``supported`` / ``contradicted`` / ``unverifiable``) against only its cited event captions.
+    They are checkpointed per video under ``factuality/`` and reported separately; they never
+    change, filter or reject QA examples.
     """
 
     if generated_questions < 1:
@@ -151,6 +158,9 @@ def run_qa(
         "review": None
         if review_llm is None
         else {"model": review_llm.chat.model, "max_tokens": review_llm.chat.max_tokens},
+        "factuality": None
+        if factuality_llm is None
+        else {"model": factuality_llm.chat.model, "max_tokens": factuality_llm.chat.max_tokens},
     }
     ids: list[str] = []
     for record in records:
@@ -181,6 +191,7 @@ def run_qa(
 
     documents_by_id: dict[str, Mapping[str, Any]] = {}
     reviews_by_id: dict[str, Mapping[str, Any]] = {}
+    factuality_by_id: dict[str, dict[str, Mapping[str, Any]]] = {}
     if resume:
         run_file = run_dir / "run.json"
         if not run_file.is_file():
@@ -213,6 +224,12 @@ def run_qa(
                 saved = json.loads(path.read_text(encoding="utf-8"))
                 if isinstance(saved, Mapping):
                     reviews_by_id.setdefault(path.stem, {}).update(saved)
+        if factuality_llm is not None:
+            factuality_dir = run_dir / "factuality"
+            for path in sorted(factuality_dir.glob("*.json")) if factuality_dir.is_dir() else ():
+                saved = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(saved, Mapping):
+                    factuality_by_id.setdefault(path.stem, {}).update(saved)
     else:
         run_dir.mkdir(parents=True, exist_ok=False)
         atomic_write_json(
@@ -260,10 +277,17 @@ def run_qa(
             }
             if review_llm is not None:
                 entry["reviews"] = reviews_by_id.get(str(record["video_id"]), {})
+            if factuality_llm is not None:
+                entry["factuality"] = dict(factuality_by_id.get(str(record["video_id"]), {}))
+                entry["factuality_summary"] = summarize_claims(entry["factuality"])
             videos.append(entry)
         quality: dict[str, Any] = {"schema_version": _REPORT_SCHEMA, "videos": videos}
         if review_llm is not None:
             quality["review_summary"] = summarize_reviews(videos)
+        if factuality_llm is not None:
+            quality["factuality_summary"] = summarize_claims(
+                [entry["factuality"] for entry in videos]
+            )
         atomic_write_json(report_path, quality)
 
     def write_run_files() -> None:
@@ -296,13 +320,21 @@ def run_qa(
             pass
         video_id = str(record["video_id"])
         existing_document = documents_by_id.get(video_id)
-        if existing_document is not None and (
-            review_llm is None
-            or all(
+        review_done = review_llm is None or (
+            existing_document is not None
+            and all(
                 example["qa_id"] in reviews_by_id.get(video_id, {})
                 for example in existing_document["examples"]
             )
-        ):
+        )
+        factuality_done = factuality_llm is None or (
+            existing_document is not None
+            and all(
+                example["qa_id"] in factuality_by_id.get(video_id, {})
+                for example in existing_document["examples"]
+            )
+        )
+        if existing_document is not None and review_done and factuality_done:
             continue
         try:
             document = existing_document
@@ -323,6 +355,23 @@ def run_qa(
                 for example in document["examples"]:
                     if example["qa_id"] not in reviews_by_id[video_id]:
                         raise ValueError(f"review for {video_id!r} is missing {example['qa_id']}")
+            if factuality_llm is not None:
+                already_fact = factuality_by_id.get(video_id, {})
+                pending = [
+                    example
+                    for example in document["examples"]
+                    if example["qa_id"] not in already_fact
+                ]
+                if pending:
+                    results_fact = review_factuality(pending, record, factuality_llm)
+                    merged_fact = {**already_fact, **results_fact}
+                    atomic_write_json(run_dir / "factuality" / f"{video_id}.json", merged_fact)
+                    factuality_by_id[video_id] = merged_fact
+                for example in document["examples"]:
+                    if example["qa_id"] not in factuality_by_id.get(video_id, {}):
+                        raise ValueError(
+                            f"factuality verdict for {video_id!r} is missing {example['qa_id']}"
+                        )
             documents_by_id[video_id] = document
             failures.pop(video_id, None)
             consecutive_failures = 0
@@ -342,6 +391,18 @@ def run_qa(
             break
 
     atomic_write_jsonl(output_path, ordered(documents_by_id))
+    if factuality_llm is not None:
+        # One record per video, mirroring qa.jsonl, so standard JSONL readers can consume it.
+        from videocap.factuality import factuality_document
+
+        fact_rows = []
+        for record in records:
+            verdicts = factuality_by_id.get(str(record["video_id"]))
+            if verdicts:
+                fact_rows.append(factuality_document(record, verdicts))
+        atomic_write_jsonl(run_dir / "factuality.jsonl", fact_rows)
+        fact_out = output_path.with_name(output_path.name + ".factuality.jsonl")
+        atomic_write_jsonl(fact_out, fact_rows)
     atomic_write_jsonl(run_dir / "failures.jsonl", failure_rows())
     write_report()
     summary = {

@@ -85,3 +85,12 @@ uv run videocap eval-report reports/ --output eval-summary.md --format markdown
 ```
 
 Aggregates one or more `videocap-eval/v0.1`/`v0.2` JSON reports: totals for runs/videos/accepted and per-metric dataset mean/min/max, with every run's aggregates and source path preserved in `records`.
+
+## Factuality metrics
+
+Pass `--factuality qa.jsonl.factuality.jsonl` (or a QA report JSON with per-video `factuality`) to
+`videocap eval` to add `factuality_f1` (supported / all verdicts) and `contradiction_rate`
+(contradicted / all verdicts) to per-video records and aggregates. They are opt-in: without the
+flag, reports and acceptance thresholds are unchanged. Add explicit thresholds such as
+`{"factuality_f1": 0.8, "contradiction_rate": 0.1}` via the Python API when you want them to
+affect `accepted`. The same facts are aggregated in `videocap qa-report` under `factuality`.

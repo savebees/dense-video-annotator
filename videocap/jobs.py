@@ -8,16 +8,13 @@ started from the CLI remain visible to the UI through :class:`RunBrowser`.
 
 from __future__ import annotations
 
-import contextlib
 import fcntl
-import hashlib
 import json
 import re
 import threading
 import time
-import time as _time
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,6 +23,23 @@ from typing import Any
 from videocap.config import Config
 from videocap.io import atomic_write_json
 from videocap.media import check_video_duration
+from videocap.qa_jobs import run_qa_job
+from videocap.run_store import (
+    RevisionConflict,
+    RunStore,
+)
+from videocap.run_store import (
+    digest as _digest,  # noqa: F401
+)
+from videocap.run_store import (
+    load_json as _load_json,
+)
+from videocap.run_store import (
+    run_lock as _run_lock,
+)
+from videocap.run_store import (
+    run_progress as _run_progress,
+)
 
 _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
@@ -40,36 +54,6 @@ class Job:
     created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     operation: str = "annotate"  # annotate | qa
     progress: dict[str, Any] = field(default_factory=dict)
-
-
-def _digest(document: Any) -> str:
-    return hashlib.sha256(
-        json.dumps(document, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
-    ).hexdigest()
-
-
-def _load_json(path: Path) -> dict[str, Any] | None:
-    try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    return parsed if isinstance(parsed, dict) else None
-
-
-def _read_jsonl(path: Path) -> list[dict[str, Any]]:
-    if not path.is_file():
-        return []
-    records: list[dict[str, Any]] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        try:
-            parsed = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(parsed, dict):
-            records.append(parsed)
-    return records
 
 
 def _parse_manifest(data: bytes) -> list[dict[str, Any]]:
@@ -116,38 +100,6 @@ def _resolve_media(records: list[dict[str, Any]], base_dir: Path) -> list[dict[s
     return resolved
 
 
-@contextlib.contextmanager
-def _run_lock(run_dir: Path, *, timeout: float = 5.0):
-    """Cross-process advisory lock on a run directory (non-blocking retry loop)."""
-
-    if fcntl is None:
-        yield
-        return
-    lock_path = run_dir.parent / ".locks" / f"{run_dir.name}.lock"
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    handle = lock_path.open("a+")
-    deadline = _time.monotonic() + timeout
-    try:
-        while True:
-            try:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                if _time.monotonic() >= deadline:
-                    raise TimeoutError(f"run {run_dir.name} is locked by another process") from None
-                _time.sleep(0.05)
-        yield
-    finally:
-        try:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        finally:
-            handle.close()
-
-
-class RevisionConflict(ValueError):
-    """The revision base changed while an edit was in flight."""
-
-
 class JobManager:
     """Starts annotation runs in background threads and reports progress."""
 
@@ -175,24 +127,6 @@ class JobManager:
             if job.operation == "annotate"
             and (self.runs_root / job.run_id / "manifest.json").is_file()
         }
-
-    @staticmethod
-    def _effective_annotations(
-        run_dir: Path,
-    ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
-        """Annotations with saved human revisions applied (same semantics as RunBrowser)."""
-
-        annotations = _read_jsonl(run_dir / "annotations.jsonl")
-        revisions: dict[str, dict[str, Any]] = {}
-        for revision in _read_jsonl(run_dir / "revisions.jsonl"):
-            video_id = revision.get("video_id")
-            if isinstance(video_id, str) and video_id:
-                revisions[video_id] = revision
-        effective = []
-        for record in annotations:
-            revision = revisions.get(str(record.get("video_id")))
-            effective.append(revision["record"] if revision is not None else record)
-        return effective, revisions
 
     def _api_module(self) -> Any:
         if self._api is not None:
@@ -251,22 +185,7 @@ class JobManager:
         }
 
     def latest_qa_report(self, run_id: str) -> tuple[str | None, Path | None]:
-        """Return (report selection, path): latest.json (reviewed), latest.none.json or None."""
-
-        run_dir = self.runs_root / run_id
-        reports = run_dir / "qa_reports"
-        reviewed = _load_json(reports / "latest.json") if reports.is_dir() else None
-        plain = _load_json(reports / "latest.none.json") if reports.is_dir() else None
-        reviewed_at = str(reviewed.get("created_at", "")) if reviewed else ""
-        plain_at = str(plain.get("created_at", "")) if plain else ""
-        if reviewed is not None and reviewed_at >= plain_at:
-            path = Path(str(reviewed.get("report", "")))
-            if path.is_file():
-                return "reviewed", path
-            return "reviewed_missing", None
-        if plain is not None:
-            return "unreviewed", None
-        return None, None
+        return RunStore(self.runs_root).latest_qa_report(run_id)
 
     def list_jobs(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -433,6 +352,7 @@ class JobManager:
         generated_questions: int,
         review_config: dict[str, Any] | None,
         include_choices: bool = True,
+        factuality_config: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Start an LLM QA generation/review job for an existing run in the background."""
 
@@ -464,6 +384,7 @@ class JobManager:
                     generated_questions,
                     review_config,
                     include_choices,
+                    factuality_config,
                 ),
                 name=f"videocap-qa-{job.job_id}",
                 daemon=True,
@@ -480,81 +401,18 @@ class JobManager:
         generated_questions: int,
         review_config: dict[str, Any] | None,
         include_choices: bool,
+        factuality_config: dict[str, Any] | None = None,
     ) -> None:
-        api = self._api_module()
-        cancel = self._cancel_events.get(job.job_id)
-        if cancel is not None and cancel.is_set():
-            job.status = "cancelled"
-            job.progress = {"stage": "queued", "phase": "cancelled"}
-            self._persist(job)
-            return
-        job.status = "running"
-        job.progress = {"stage": "running", "phase": "running"}
-        self._persist(job)
-        run = self.runs_root / job.run_id
-        try:
-            config = Config.from_dict(config_document) if config_document else None
-            review_config_obj = Config.from_dict(review_config) if review_config else None
-            report_dir = run / "qa_reports"
-            report_dir.mkdir(parents=True, exist_ok=True)
-            review_token = (
-                hashlib.sha256(json.dumps(review_config, sort_keys=True).encode()).hexdigest()[:10]
-                if review_config
-                else "none"
-            )
-            report_path = report_dir / f"qa-report__{review_token}__g{generated_questions}.json"
-            # Keep the latest QA job pointer for the UI; older reports stay for auditing.
-            qa_run_dir = Path(qa_root) / f"run__{job.run_id}__{job.job_id[:8]}"
-            effective_records, _revs = self._effective_annotations(run)
-            qa_input = run / f"qa_input__{job.job_id}.jsonl"
-            from videocap.io import atomic_write_jsonl as _awj
-
-            _awj(qa_input, effective_records)
-            result = api.generate_qa(
-                qa_input,
-                output=run / "qa.jsonl",
-                config=config,
-                report=report_path if review_config_obj is not None else None,
-                include_choices=include_choices,
-                generated_questions=generated_questions,
-                output_root=qa_run_dir,
-                run_id="run",
-                resume=False,
-                review_config=review_config_obj,
-                should_stop=cancel.is_set if cancel is not None else None,
-            )
-            state = {
-                "job_id": job.job_id,
-                "created_at": job.created_at,
-                "report": str(report_path) if review_config_obj is not None else None,
-                "review_requested": review_config_obj is not None,
-                "qa_run_dir": str(result.run_dir),
-            }
-            atomic_write_json(run / "qa_latest.json", state)
-            if review_config_obj is None:
-                atomic_write_json(report_dir / "latest.none.json", state)
-            else:
-                atomic_write_json(report_dir / "latest.json", state)
-            job.progress = {
-                "stage": "done",
-                "phase": "cancelled" if result.summary.get("interrupted") else "done",
-                "succeeded": result.summary["succeeded"],
-                "failed": result.summary["failed"],
-                "videos": result.summary["videos"],
-            }
-            if result.summary.get("interrupted") or (cancel is not None and cancel.is_set()):
-                job.status = "cancelled"
-            elif result.summary.get("failed"):
-                job.status = "done_with_failures"
-            else:
-                job.status = "done"
-        except Exception as exc:
-            job.error = f"{type(exc).__name__}: {exc}"
-            job.status = "failed"
-            job.progress = {**job.progress, "phase": "failed"}
-        finally:
-            self._cancel_events.pop(job.job_id, None)
-        self._persist(job)
+        run_qa_job(
+            self,
+            job,
+            qa_root,
+            config_document,
+            generated_questions,
+            review_config,
+            include_choices,
+            factuality_config,
+        )
 
     def cancel(self, job_id: str) -> dict[str, Any]:
         """Request cooperative cancellation of a queued or running job."""
@@ -624,249 +482,10 @@ class JobManager:
             time.sleep(0.05)
 
 
-def _run_progress(run_dir: Path) -> dict[str, Any]:
-    summary = _load_json(run_dir / "summary.json") or {}
-    manifest = _load_json(run_dir / "manifest.json") or {}
-    annotations = _read_jsonl(run_dir / "annotations.jsonl")
-    failures = _read_jsonl(run_dir / "failures.jsonl")
-    stage_root = run_dir / "stages"
-    running: str | None = None
-    if stage_root.is_dir() and not summary:
-        done_ids = {record.get("video_id") for record in annotations} | {
-            record.get("video_id") for record in failures
-        }
-        for sample_dir in sorted(stage_root.iterdir()):
-            if sample_dir.is_dir() and sample_dir.name not in done_ids:
-                running = sample_dir.name
-                break
-    return {
-        "videos": summary.get("videos")
-        or manifest.get("dataset", {}).get("videos")
-        or len(annotations) + len(failures),
-        "succeeded": summary.get("succeeded", len(annotations)),
-        "failed": summary.get("failed", len(failures)),
-        "current_video": running,
-        "failures_by_stage": summary.get("failures", {}).get("by_stage", {}),
-        **(_load_json(run_dir / "progress.json") or {}),
-    }
+class RunBrowser(RunStore):
+    """Backwards-compatible facade over :class:`videocap.run_store.RunStore`."""
+
+    pass
 
 
-class RunBrowser:
-    """Read-only access to annotation artifacts for the web UI."""
-
-    def __init__(self, runs_root: str | Path = "runs") -> None:
-        self.runs_root = Path(runs_root).expanduser().resolve()
-
-    def _dir(self, run_id: str) -> Path:
-        if not _SAFE_ID.match(run_id):
-            raise ValueError("invalid run id")
-        path = self.runs_root / run_id
-        if not path.is_dir() or path.name.startswith(("_", ".")):
-            raise FileNotFoundError(run_id)
-        return path
-
-    def list_runs(self, job_status: Mapping[str, str] | None = None) -> list[dict[str, Any]]:
-        """List run directories; ``job_status`` maps run_id to a live job status."""
-
-        statuses = job_status or {}
-        runs: list[dict[str, Any]] = []
-        if not self.runs_root.is_dir():
-            return runs
-        for run_dir in sorted(self.runs_root.iterdir(), reverse=True):
-            if not run_dir.is_dir() or run_dir.name.startswith(("_", ".")):
-                continue
-            manifest = _load_json(run_dir / "manifest.json")
-            if manifest is None and not (run_dir / "summary.json").is_file():
-                continue
-            progress = _run_progress(run_dir)
-            summary = _load_json(run_dir / "summary.json") or {}
-            ui_job = _load_json(run_dir / "ui_job.json") or {}
-            stored_status = ui_job.get("status")
-            live = statuses.get(run_dir.name)
-            if live in {"queued", "running"} and not summary:
-                status = live
-            elif stored_status == "done_with_failures" and summary:
-                status = "done_with_failures"
-            elif summary:
-                status = "completed"
-            else:
-                status = "partial"
-            runs.append(
-                {
-                    "run_id": run_dir.name,
-                    "created_at": (manifest or {}).get("created_at") or ui_job.get("created_at"),
-                    "status": status,
-                    "duration_sec": summary.get("duration_sec"),
-                    **progress,
-                }
-            )
-        return runs
-
-    def run_detail(self, run_id: str) -> dict[str, Any]:
-        run_dir = self._dir(run_id)
-        summary = _load_json(run_dir / "summary.json") or {}
-        manifest = _load_json(run_dir / "manifest.json") or {}
-        annotations = _read_jsonl(run_dir / "annotations.jsonl")
-        failures = _read_jsonl(run_dir / "failures.jsonl")
-        stages: dict[str, str] = {}
-        stage_root = run_dir / "stages"
-        if stage_root.is_dir():
-            for sample_dir in stage_root.iterdir():
-                if not sample_dir.is_dir():
-                    continue
-                if (sample_dir / "failure.json").is_file():
-                    stages[sample_dir.name] = "failed"
-                elif (sample_dir / "global_caption.json").is_file():
-                    stages[sample_dir.name] = "done"
-                else:
-                    stages[sample_dir.name] = "running"
-        return {
-            "run_id": run_id,
-            "summary": summary,
-            "dataset": manifest.get("dataset", {}),
-            "annotations": annotations,
-            "failures": failures,
-            "stages": stages,
-        }
-
-    def qa_ready(self, run_id: str, qa_dir: Path) -> list[str]:
-        """Video ids in ``run_id`` with a run-scoped QA cache entry matching the record.
-
-        Entries are looked up under ``qa_dir/<run_id>/<video_id>.json`` and validated by
-        their saved source hash; stale or other-run entries do not count.
-        """
-
-        ready: list[str] = []
-        effective, _revisions = self.effective_annotations(run_id)
-        for record in effective:
-            video_id = str(record["video_id"])
-            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", video_id):
-                continue
-            path = qa_dir / run_id / f"{video_id}.json"
-            data = _load_json(path)
-            if data is None:
-                continue
-            if data.get("source_sha256") == _digest(record):
-                ready.append(video_id)
-        return ready
-
-    def revisions_path(self, run_id: str) -> Path:
-        return self._dir(run_id) / "revisions.jsonl"
-
-    def load_revisions(self, run_id: str) -> dict[str, dict[str, Any]]:
-        revisions = {}
-        for revision in _read_jsonl(self.revisions_path(run_id)):
-            video_id = revision.get("video_id")
-            if isinstance(video_id, str) and video_id:
-                revisions[video_id] = revision
-        return revisions
-
-    def save_revision(
-        self,
-        run_id: str,
-        record: Mapping[str, Any],
-        *,
-        expected_revision: int | None = None,
-    ) -> dict[str, Any]:
-        """Append an immutable revision lineage entry; original annotations stay untouched.
-
-        ``expected_revision`` (optimistic concurrency): when provided it must equal the
-        current revision count for the video, otherwise a conflict error is raised.
-        """
-
-        run_dir = self._dir(run_id)
-        with _run_lock(run_dir):
-            return self._save_revision_locked(run_dir, run_id, record, expected_revision)
-
-    def _save_revision_locked(
-        self, run_dir: Path, run_id: str, record: Mapping[str, Any], expected_revision: int | None
-    ) -> dict[str, Any]:
-        from videocap.io import atomic_write_jsonl
-        from videocap.schema import validate_record
-
-        original = None
-        for item in self.run_detail(run_id)["annotations"]:
-            if item["video_id"] == record.get("video_id"):
-                original = item
-                break
-        if original is None:
-            raise ValueError(f"video {record.get('video_id')!r} has no annotation in run {run_id}")
-        video_id = str(record["video_id"])
-        attempts = [
-            item
-            for item in _read_jsonl(run_dir / "edit_attempts.jsonl")
-            if item.get("video_id") == video_id
-        ]
-        if expected_revision is not None and expected_revision != len(attempts):
-            raise RevisionConflict(
-                f"video {video_id!r} is at revision {len(attempts)}, expected {expected_revision}"
-            )
-        revision_number = len(attempts) + 1
-        payload: dict[str, Any] = {
-            "schema_version": "videocap-revision/v0.1",
-            "run_id": run_id,
-            "video_id": video_id,
-            "revision": revision_number,
-            "created_at": datetime.now(timezone.utc).isoformat(),
-            "source_sha256": _digest(original),
-            "captions": dict(record.get("captions", {})),
-            "events": list(record.get("events", [])),
-            "record": {key: value for key, value in record.items() if not key.startswith("_")},
-        }
-        payload["record"] = {
-            k: v for k, v in payload["record"].items() if k not in {"source_sha256", "revision"}
-        }
-        validate_record(payload["record"])
-        atomic_write_jsonl(
-            run_dir / "edit_attempts.jsonl",
-            [*attempts, {"video_id": video_id, "number": revision_number}],
-        )
-        atomic_write_jsonl(
-            run_dir / "revisions.jsonl",
-            [*_read_jsonl(run_dir / "revisions.jsonl"), payload],
-        )
-        return {key: payload[key] for key in ("video_id", "revision")}
-
-    def effective_annotations(
-        self, run_id: str
-    ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
-        """Annotations with saved human revisions applied, plus the revision index."""
-
-        base = self.run_detail(run_id)["annotations"]
-        revisions = self.load_revisions(run_id)
-        result: list[dict[str, Any]] = []
-        for record in base:
-            revision = revisions.get(str(record["video_id"]))
-            result.append(revision["record"] if revision is not None else record)
-        return result, revisions
-
-    def export(self, run_id: str) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
-        run_dir = self._dir(run_id)
-        config = _load_json(run_dir / "config.json") or {}
-        primary = config.get("pipeline", {}).get("output_name", "annotations.jsonl")
-        effective, _revisions = self.effective_annotations(run_id)
-        return (
-            primary,
-            effective,
-            _read_jsonl(run_dir / "failures.jsonl"),
-        )
-
-    def video_file(self, run_id: str, video_id: str) -> Path:
-        run_dir = self._dir(run_id)
-        for record in _read_jsonl(run_dir / "input_manifest.jsonl"):
-            if record.get("video_id") == video_id:
-                path = Path(record["video_path"])
-                if path.is_file():
-                    return path
-        raise FileNotFoundError(video_id)
-
-    def media_index(self, run_id: str) -> dict[str, Path]:
-        run_dir = self._dir(run_id)
-        return {
-            str(record["video_id"]): Path(record["video_path"])
-            for record in _read_jsonl(run_dir / "input_manifest.jsonl")
-            if Path(record.get("video_path", "")).is_file()
-        }
-
-
-__all__ = ["JobManager", "Job", "RunBrowser"]
+__all__ = ["JobManager", "Job", "RunBrowser", "RevisionConflict"]

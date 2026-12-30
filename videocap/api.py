@@ -164,6 +164,7 @@ def generate_qa(
     run_id: str | None = None,
     resume: bool = False,
     review_config: Config | str | Path | None = None,
+    factuality_config: Config | str | Path | None = None,
     max_batch_failures: int | None = None,
     should_stop: Callable[[], bool] | None = None,
 ) -> QARunResult:
@@ -175,6 +176,9 @@ def generate_qa(
         records = list(annotations)
     generate_llm = LLM(_as_config(config).llm) if config is not None else None
     review_llm = LLM(_as_config(review_config).llm) if review_config is not None else None
+    factuality_llm = (
+        LLM(_as_config(factuality_config).llm) if factuality_config is not None else None
+    )
     return run_qa(
         records,
         output=output,
@@ -188,6 +192,7 @@ def generate_qa(
         resume=resume,
         max_batch_failures=max_batch_failures,
         review_llm=review_llm,
+        factuality_llm=factuality_llm,
         should_stop=should_stop,
     )
 
@@ -199,8 +204,12 @@ def run_eval(
     split: str = "unspecified",
     thresholds: Mapping[str, float] = DEFAULT_THRESHOLDS,
     tokenizer: str = "cjk_char",
+    factuality: str | Path | Mapping[str, Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Evaluate annotations against one reference (returns v0.1) or several (v0.2).
+
+    ``factuality`` may be a path to a factuality JSONL/QA report or a mapping of
+    ``video_id -> {qa_id: verdict}``; when supplied per-video factuality metrics are added.
 
     A reference may be a path, a ``NAME=PATH`` string or a :class:`ReferenceSet`.
     """
@@ -225,6 +234,13 @@ def run_eval(
         else:
             name, path = Path(text).stem, text
         named.append(ReferenceSet(name=name, records=tuple(_read_jsonl(Path(path)))))
+    factuality_map: Mapping[str, Mapping[str, Any]] | None = None
+    if isinstance(factuality, (str, Path)):
+        from videocap.factuality import load_factuality
+
+        factuality_map = load_factuality(factuality)
+    elif factuality is not None:
+        factuality_map = factuality
     if len(named) == 1:
         return evaluate_dataset(
             candidate_records,
@@ -232,7 +248,13 @@ def run_eval(
             split=split,
             thresholds=thresholds,
             tokenizer=tokenizer,
+            factuality=factuality_map,
         )
     return evaluate_references(
-        candidate_records, named, split=split, thresholds=thresholds, tokenizer=tokenizer
+        candidate_records,
+        named,
+        split=split,
+        thresholds=thresholds,
+        tokenizer=tokenizer,
+        factuality=factuality_map,
     )

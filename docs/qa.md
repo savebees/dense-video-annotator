@@ -139,3 +139,18 @@ uv run videocap qa-report runs/nightly runs/morning --output qa-summary.json
 ```
 
 Each run directory uses its latest `qa-report.json` (or the report selected by `qa_reports/latest*.json` pointers); explicit report JSON files are also accepted. The summary includes run/video/example counts, rejected totals and reasons, grounding F1 mean/min, LLM review verdicts overall and per model, and per-run records. Duplicate QA examples are rejected rather than silently double-counted. Use `--format markdown` or `csv` for a quick table; the web UI button **Dataset QA report** exposes the same aggregate over runs.
+
+### Factuality: sentence-claim verdicts
+
+```bash
+uv run videocap qa annotations.jsonl --output qa.jsonl --report qa-report.json \
+  --factuality-config configs/videocap.json
+```
+
+Each QA example is checked against **only the captions of its cited events** and receives a
+`supported`, `contradicted`, or `unverifiable` verdict with a reason. Verdicts are evidence-relative
+predictions from the reviewer model, not ground-truth labels; they never filter or rewrite QA
+examples. Per-video verdicts are checkpointed under the QA run's `factuality/` directory and written
+next to the QA output as `qa.jsonl.factuality.jsonl` (schema `videocap-factuality/v0.1`). Every
+verdict includes the cited captions and an `evidence_sha256`, so a later annotation edit can be
+detected as stale.

@@ -14,6 +14,8 @@ from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from videocap.factuality import FACTUALITY_VERDICTS
+
 
 def _read_json(path: Path) -> dict[str, Any]:
     document = json.loads(path.read_text(encoding="utf-8"))
@@ -110,6 +112,24 @@ def _mean(values: Sequence[float]) -> float | None:
     return round(sum(values) / len(values), 6) if values else None
 
 
+def _summarize_factuality(factuality: Mapping[str, Any]) -> dict[str, Any]:
+    counts = {verdict: 0 for verdict in FACTUALITY_VERDICTS}
+    for entry in factuality.values():
+        verdict = entry.get("verdict") if isinstance(entry, Mapping) else None
+        if verdict in counts:
+            counts[verdict] += 1
+    total = sum(counts.values())
+    return {
+        "answers": total,
+        "claims": sum(
+            len(entry.get("claims") or [])
+            for entry in factuality.values()
+            if isinstance(entry, Mapping)
+        ),
+        **counts,
+    }
+
+
 def aggregate_qa_reports(inputs: Iterable[str | Path]) -> dict[str, Any]:
     """Aggregate multiple run directories or QA report files into one dataset view.
 
@@ -127,6 +147,10 @@ def aggregate_qa_reports(inputs: Iterable[str | Path]) -> dict[str, Any]:
     seen: set[tuple[str, str, str]] = set()
     groundings: list[float] = []
     rejected_total = 0
+    factuality_counts = {verdict: 0 for verdict in FACTUALITY_VERDICTS}
+    factuality_claims = 0
+    factuality_answers = 0
+    factuality_by_model: dict[str, dict[str, int]] = {}
     for run_id, path in sources:
         report = _read_json(path)
         if not str(report.get("schema_version", "")).startswith("videocap-qa-report/"):
@@ -144,6 +168,18 @@ def aggregate_qa_reports(inputs: Iterable[str | Path]) -> dict[str, Any]:
             for reason, count in (video.get("rejected_by_reason") or {}).items():
                 by_reason[str(reason)] = by_reason.get(str(reason), 0) + int(count)
             rejected_total += int(video.get("rejected_total", 0))
+            for verdict_entry in (video.get("factuality") or {}).values():
+                verdict = verdict_entry.get("verdict")
+                if verdict in factuality_counts:
+                    factuality_counts[verdict] += 1
+                model = str(verdict_entry.get("model") or "unknown")
+                bucket_model = factuality_by_model.setdefault(
+                    model, {item: 0 for item in FACTUALITY_VERDICTS}
+                )
+                if verdict in bucket_model:
+                    bucket_model[verdict] += 1
+                factuality_claims += len(verdict_entry.get("claims") or [])
+                factuality_answers += 1
             for review in (video.get("reviews") or {}).values():
                 verdict = review.get("verdict", "uncertain")
                 verdicts[verdict] = verdicts.get(verdict, 0) + 1
@@ -163,6 +199,8 @@ def aggregate_qa_reports(inputs: Iterable[str | Path]) -> dict[str, Any]:
                     "rejected_by_reason": dict(video.get("rejected_by_reason") or {}),
                     "duplicate_questions": list(video.get("duplicate_questions") or []),
                     "reviewed": bool(video.get("reviews")),
+                    "factuality_answers": len(video.get("factuality") or {}),
+                    "factuality_summary": _summarize_factuality(video.get("factuality") or {}),
                 }
             )
     return {
@@ -174,6 +212,12 @@ def aggregate_qa_reports(inputs: Iterable[str | Path]) -> dict[str, Any]:
         "unreviewed_videos": sum(1 for item in videos if not item["reviewed"]),
         "rejected_total": rejected_total,
         "rejected_by_reason": dict(sorted(by_reason.items())),
+        "factuality": {
+            "answers": factuality_answers,
+            "claims": factuality_claims,
+            **factuality_counts,
+            "by_model": factuality_by_model,
+        },
         "grounding_f1": {
             "count": len(groundings),
             "mean": _mean(groundings),

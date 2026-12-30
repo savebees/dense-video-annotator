@@ -271,3 +271,15 @@ uv run videocap run videos.jsonl --config configs/ollama.json --output-root runs
 Local models must support OpenAI-style `image_url` data URIs (all presets above do).
 `--config` also applies to `videocap qa --config` and `videocap ui --config`; the web UI's
 "Choose a provider preset" selector fills the config box from the same list.
+
+## Architecture
+
+- `videocap/phases.py`: composable `Phase` graph for annotation (`PhaseGraph.default()` keeps the
+  existing five-stage artifacts and stage error names). `VideoCap.phase_graph` can be replaced for
+  experiments without editing the orchestration loop.
+- `videocap/run_store.py`: file-backed run/revision/export/QA-pointer store. `jobs.RunBrowser` and
+  `jobs.RevisionConflict` remain compatible aliases.
+- `videocap/router.py`: pure WSGI request dispatch; `videocap/ui.py` is now the HTTP/SSE adapter
+  and `videocap/qa_jobs.py` contains QA background-job execution.
+- `videocap/factuality.py`: sentence-claim review, checkpoints and loaders. `qa` accepts
+  `--factuality-config`; `eval` accepts `--factuality` as an optional input.

@@ -141,6 +141,10 @@ def _parser() -> argparse.ArgumentParser:
         help="Report format written to --output (default: json)",
     )
     evaluate.add_argument(
+        "--factuality",
+        help="Optional factuality JSONL (qa output .factuality.jsonl) or QA report JSON",
+    )
+    evaluate.add_argument(
         "--tokenizer",
         choices=TOKENIZER_MODES,
         default=DEFAULT_TOKENIZER,
@@ -183,6 +187,10 @@ def _parser() -> argparse.ArgumentParser:
     qa.add_argument(
         "--review-config",
         help="Optional LLM config used to review every QA answer against its cited events",
+    )
+    qa.add_argument(
+        "--factuality-config",
+        help="Optional LLM config for sentence-level factuality verdicts against cited evidence",
     )
     qa.add_argument(
         "--max-batch-failures",
@@ -293,12 +301,18 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "eval":
         candidates = _read_jsonl(args.candidates)
         reference_sets = _reference_sets(args.references)
+        factuality_map = None
+        if args.factuality:
+            from videocap.factuality import load_factuality
+
+            factuality_map = load_factuality(args.factuality)
         if len(reference_sets) == 1:
             report = evaluate_dataset(
                 candidates,
                 reference_sets[0].records,
                 split=args.split,
                 tokenizer=args.tokenizer,
+                factuality=factuality_map,
             )
         else:
             report = evaluate_references(
@@ -306,6 +320,7 @@ def main(argv: list[str] | None = None) -> int:
                 reference_sets,
                 split=args.split,
                 tokenizer=args.tokenizer,
+                factuality=factuality_map,
             )
         output_path = Path(args.output).expanduser()
         if args.format == "json":
@@ -320,7 +335,10 @@ def main(argv: list[str] | None = None) -> int:
         records = _read_jsonl(args.annotations)
         llm = LLM(Config.load(args.config).llm) if args.config else None
         review_llm = LLM(Config.load(args.review_config).llm) if args.review_config else None
-        if review_llm is not None and not args.report:
+        factuality_llm = (
+            LLM(Config.load(args.factuality_config).llm) if args.factuality_config else None
+        )
+        if (review_llm is not None or factuality_llm is not None) and not args.report:
             raise ValueError("--review-config requires --report to write review verdicts")
         result = run_qa(
             records,
@@ -335,6 +353,7 @@ def main(argv: list[str] | None = None) -> int:
             resume=args.resume,
             max_batch_failures=args.max_batch_failures,
             review_llm=review_llm,
+            factuality_llm=factuality_llm,
         )
         print(args.output)
         print(_format_qa_report(result), file=sys.stderr)

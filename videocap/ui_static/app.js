@@ -261,9 +261,10 @@
     else if (state.activeTab === "json") body.innerHTML = `<pre>${esc(JSON.stringify(record, null, 2))}</pre>`;
     else {
       body.innerHTML = await qaHtml();
-      const gen = $("qa-generate"), rev = $("qa-review");
+      const gen = $("qa-generate"), rev = $("qa-review"), fact = $("qa-fact");
       if (gen) gen.onclick = () => startQaJob(false);
       if (rev) rev.onclick = () => startQaJob(true);
+      if (fact) fact.onclick = () => startQaJob(false, true);
     }
   }
 
@@ -387,6 +388,7 @@
       <label class="hint">Questions per video <input id="qa-count" type="number" min="1" max="20" value="4" style="width:64px;margin:0 4px"></label>
       <button id="qa-generate" class="ghost small" ${running ? "disabled" : ""}>Generate LLM QA${running ? ` (${esc(job.status)}${jobProgress})` : ""}</button>
       <button id="qa-review" class="ghost small" ${running ? "disabled" : ""}>Generate LLM QA + review</button>
+      <button id="qa-fact" class="ghost small" ${running ? "disabled" : ""}>Check answer claims (factuality)</button>
       ${jobLine}${reportHtml}
     </div>`;
     state.qa = qa.map((qa, index) => `
@@ -396,19 +398,19 @@
         <p class="a">${esc(qa.answer)}</p>
         ${qa.choices ? `<ol class="choices">${qa.choices.map((c) => `<li>${esc(c)}</li>`).join("")}</ol>` : ""}
         <div class="prov">events: ${esc((qa.provenance.event_ids || []).join(", "))} · frames: ${esc((qa.provenance.evidence_frames_ms || []).join(", ") || "—")}</div>
-        ${(() => { const r = state.qaReport && state.qaReport.videos && state.qaReport.videos.find((v) => v.video_id === state.selectedVideo); const verdict = r && r.reviews && r.reviews[qa.qa_id]; return verdict ? `<div class="qa-verdict ${esc(verdict.verdict)}">${esc(verdict.verdict)} · ${esc(verdict.reason)}</div>` : ""; })()}
+        ${(() => { const r = state.qaReport && state.qaReport.videos && state.qaReport.videos.find((v) => v.video_id === state.selectedVideo); const verdict = r && r.factuality && r.factuality[qa.qa_id]; return verdict ? `<div class="qa-verdict ${esc(verdict.verdict)}">factuality: ${esc(verdict.verdict)} · ${esc(verdict.reason)}</div>` : ""; })()}
       </div>`).join("");
     return toolbar + state.qa;
   }
 
-  async function startQaJob(withReview) {
+  async function startQaJob(withReview, withFactuality = false) {
     if (!state.selectedRun) return;
     const msg = $("new-run-msg");
     let config;
     try { config = JSON.parse($("config").value); } catch (error) { toast(`Config is not valid JSON: ${error.message}`); return; }
     const count = Math.max(1, parseInt($("qa-count")?.value || "4", 10) || 4);
     try {
-      const job = await api(`/api/runs/${encodeURIComponent(state.selectedRun)}/qa-job`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ config, generated_questions: count, review_config: withReview ? config : null }) });
+      const job = await api(`/api/runs/${encodeURIComponent(state.selectedRun)}/qa-job`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ config, generated_questions: count, review_config: withReview ? config : null, factuality_config: withFactuality ? config : null }) });
       toast(`QA job started (${job.status})`);
       state.qaStatus = { job };
       renderVideo();
