@@ -226,7 +226,7 @@ Paste into Claude Code, Codex or another agent:
 - [x] Reference-based evaluation with reproducible dataset-level reports.
 - [x] Grounded QA: template, multiple-choice, LLM-generated, filtered and resumable.
 - [x] Optional LLM answer review in the QA report.
-- [ ] A recorded VLM QA smoke test (review is currently covered by deterministic tests only).
+- [x] Recorded real VLM/LLM end-to-end smoke test — see [docs/smoke-test-2026-12-30.md](docs/smoke-test-2026-12-30.md).
 
 ## 🩷 Acknowledgements
 

@@ -11,8 +11,8 @@
     "model": "glm-4.6v-flash",
     "frame_height": 460,
     "timeout_sec": 300,
-    "max_retries": 2,
-    "max_parse_retries": 2,
+    "max_retries": 6,
+    "max_parse_retries": 3,
     "max_tokens": 1500,
     "extra_body": {
       "thinking": {
@@ -25,7 +25,7 @@
     "api_key_env": "DEEPSEEK_API_KEY",
     "model": "deepseek-flash",
     "timeout_sec": 300,
-    "max_retries": 2,
+    "max_retries": 4,
     "max_parse_retries": 2,
     "max_tokens": 2500,
     "extra_body": {

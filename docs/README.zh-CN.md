@@ -211,7 +211,7 @@ uv run videocap qa annotations.jsonl --output qa.jsonl \
 - [x] 基于参考标注的评估与可复现的数据集级报告。
 - [x] Grounded QA：模板题、选择题、LLM 生成、单题过滤与断点续跑。
 - [x] QA 报告中的可选 LLM 答案复核。
-- [ ] 记录一次真实的 VLM QA smoke test（当前复核仅由确定性测试覆盖）。
+- [x] 已记录一次真实 VLM/LLM 端到端 smoke test，见 [smoke-test-2026-12-30.md](smoke-test-2026-12-30.md)。
 
 ## 🩷 致谢
 
